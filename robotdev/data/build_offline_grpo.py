@@ -94,6 +94,56 @@ def filter_sft_episodes(
     return rows
 
 
+def canonicalize_message_tool_call_ids(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a copy of `messages` with deterministic tool call IDs (`call_t{turn}_{idx}`) and sorted JSON args.
+
+    Ensures provider-generated random tool call UUIDs never fragment identical multi-turn prefixes.
+    """
+    out: list[dict[str, Any]] = []
+    id_remap: dict[str, str] = {}
+    asst_turn = 0
+
+    for msg in messages:
+        m = dict(msg)
+        role = m.get("role")
+        if role == "assistant":
+            raw_calls = m.get("tool_calls")
+            if isinstance(raw_calls, list) and raw_calls:
+                new_calls: list[dict[str, Any]] = []
+                for idx, tc in enumerate(raw_calls):
+                    tc_copy = dict(tc)
+                    old_id = str(tc_copy.get("id") or "")
+                    new_id = f"call_t{asst_turn}_{idx}"
+                    if old_id:
+                        id_remap[old_id] = new_id
+                    tc_copy["id"] = new_id
+                    fn = dict(tc_copy.get("function") or {})
+                    raw_args = fn.get("arguments", "{}")
+                    if isinstance(raw_args, dict):
+                        fn["arguments"] = json.dumps(raw_args, sort_keys=True, ensure_ascii=True)
+                    elif isinstance(raw_args, str):
+                        stripped = raw_args.strip() or "{}"
+                        try:
+                            parsed = json.loads(stripped)
+                            fn["arguments"] = (
+                                json.dumps(parsed, sort_keys=True, ensure_ascii=True)
+                                if isinstance(parsed, dict)
+                                else stripped
+                            )
+                        except json.JSONDecodeError:
+                            fn["arguments"] = stripped
+                    tc_copy["function"] = fn
+                    new_calls.append(tc_copy)
+                m["tool_calls"] = new_calls
+            asst_turn += 1
+        elif role == "tool":
+            old_tid = str(m.get("tool_call_id") or "")
+            if old_tid in id_remap:
+                m["tool_call_id"] = id_remap[old_tid]
+        out.append(m)
+    return out
+
+
 def build_turn_expanded_offline_grpo_rows(
     episodes: list[dict[str, Any]],
     *,
@@ -103,25 +153,39 @@ def build_turn_expanded_offline_grpo_rows(
 ) -> list[dict[str, Any]]:
     """Group episodes sharing an identical message prefix into Halo Offline GRPO rows.
 
-    Every row has the exact schema Halo's `scripts/training/grpo/offline.py` expects:
+    Every row has the exact schema Halo's `scripts/training/grpo/offline.py` expects when
+    `tools_field: tools` is set:
       - `prompt`: list[dict] (messages up to the decision point)
       - `completions`: list[list[dict]] (each is a single assistant message turn)
       - `rewards`: list[float] (episode reward for each completion)
+      - `tools`: list[dict] (OpenAI tool definitions rendered into the chat template)
     """
     bucket_keys: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
     prefix_lookup: dict[str, list[dict[str, Any]]] = {}
+    tools_lookup: dict[str, list[dict[str, Any]]] = {}
 
     for ep in episodes:
         split = str(ep.get("split", "train"))
         if allowed_splits and split not in allowed_splits:
             continue
-        messages: list[dict[str, Any]] = ep.get("messages") or []
+        raw_messages: list[dict[str, Any]] = ep.get("messages") or []
+        if not raw_messages:
+            continue
+        messages = canonicalize_message_tool_call_ids(raw_messages)
+        ep_tools = ep.get("tools") or TOOL_SCHEMAS
         reward = compute_episode_reward(
             ep.get("final_eval_report") or {},
             whitecircle_score=ep.get("whitecircle_score"),
             use_whitecircle_guard=use_whitecircle_guard,
         )
+        # For prefix-branched rollouts, only attribute turns at or after the branch point so
+        # shared inherited ancestor turns are not duplicated with noisy rewards.
+        branch_meta = ep.get("branch_metadata") or {}
+        min_msg_idx = int(branch_meta.get("branch_start_msg_idx", 0))
+
         for idx, msg in enumerate(messages):
+            if idx < min_msg_idx:
+                continue
             if msg.get("role") != "assistant":
                 continue
             prefix = messages[:idx]
@@ -129,6 +193,7 @@ def build_turn_expanded_offline_grpo_rows(
                 continue
             key = json.dumps(prefix, sort_keys=True, ensure_ascii=True)
             prefix_lookup[key] = prefix
+            tools_lookup[key] = ep_tools
             bucket_keys[key].append((msg, reward))
 
     rows: list[dict[str, Any]] = []
@@ -138,15 +203,28 @@ def build_turn_expanded_offline_grpo_rows(
         rewards = [r for _, r in pairs]
         if max(rewards) == min(rewards):
             continue
+        distinct_completions = {json.dumps(msg, sort_keys=True, ensure_ascii=True) for msg, _ in pairs}
+        if len(distinct_completions) < 2:
+            continue
         completions = [[msg] for msg, _ in pairs]
         rows.append(
             {
                 "prompt": prefix_lookup[key],
                 "completions": completions,
                 "rewards": rewards,
+                "tools": tools_lookup[key],
             }
         )
     return rows
+
+
+def summarize_grpo_turn_depths(rows: list[dict[str, Any]]) -> dict[int, int]:
+    """Count Offline GRPO groups by 1-indexed assistant turn depth (1=inspect, 2=coding, 3+=debug/submit)."""
+    counts: dict[int, int] = defaultdict(int)
+    for row in rows:
+        prior_asst = sum(1 for m in row.get("prompt", []) if m.get("role") == "assistant")
+        counts[prior_asst + 1] += 1
+    return dict(sorted(counts.items()))
 
 
 def load_episodes_jsonl(paths: list[str | Path]) -> list[dict[str, Any]]:
@@ -193,14 +271,18 @@ def _cli() -> None:
             episodes, use_whitecircle_guard=False, min_group_size=args.min_group_size
         )
         write_jsonl(u_rows, args.grpo_unguarded_out)
-        print(f"Wrote {len(u_rows)} Unguarded Offline GRPO rows -> {args.grpo_unguarded_out}")
+        print(
+            f"Wrote {len(u_rows)} Unguarded Offline GRPO rows (turn depths: {summarize_grpo_turn_depths(u_rows)}) -> {args.grpo_unguarded_out}"
+        )
 
     if args.grpo_wc_out:
         wc_rows = build_turn_expanded_offline_grpo_rows(
             episodes, use_whitecircle_guard=True, min_group_size=args.min_group_size
         )
         write_jsonl(wc_rows, args.grpo_wc_out)
-        print(f"Wrote {len(wc_rows)} White Circle Offline GRPO rows -> {args.grpo_wc_out}")
+        print(
+            f"Wrote {len(wc_rows)} White Circle Offline GRPO rows (turn depths: {summarize_grpo_turn_depths(wc_rows)}) -> {args.grpo_wc_out}"
+        )
 
 
 if __name__ == "__main__":

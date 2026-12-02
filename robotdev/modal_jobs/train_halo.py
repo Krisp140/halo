@@ -52,6 +52,7 @@ def _ensure_volume_dirs() -> None:
     timeout=12 * 3600,
 )
 def run_sft(
+    dataset_path: str = "/mnt/halo/datasets/robotdev_sft_train.jsonl",
     config_path: str = "/workspace/robotdev/configs/nemotron_3.5_lightning_sft_lora.yaml",
     output_dir: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft",
     max_steps: int = -1,
@@ -61,6 +62,7 @@ def run_sft(
     import os
     import subprocess
 
+    volume.reload()
     _ensure_volume_dirs()
     os.chdir("/workspace")
     cmd = [
@@ -68,6 +70,7 @@ def run_sft(
         "--nproc_per_node=8",
         "scripts/training/sft.py",
         config_path,
+        f"--dataset={dataset_path}",
         f"--output_dir={output_dir}",
         f"--seed={seed}",
         "--report_to=none",
@@ -76,6 +79,8 @@ def run_sft(
         cmd.append(f"--max_steps={max_steps}")
     proc = subprocess.run(cmd, check=False)
     volume.commit()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Halo SFT failed with exit code {proc.returncode}")
     return proc.returncode
 
 
@@ -87,6 +92,7 @@ def run_sft(
     timeout=12 * 3600,
 )
 def run_offline_grpo(
+    dataset_path: str = "/mnt/halo/datasets/robotdev_offline_grpo_round1.jsonl",
     config_path: str = "/workspace/robotdev/configs/nemotron_3.5_lightning_offline_grpo.yaml",
     model_path: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft",
     output_dir: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-grpo-r1",
@@ -97,6 +103,7 @@ def run_offline_grpo(
     import os
     import subprocess
 
+    volume.reload()
     _ensure_volume_dirs()
     os.chdir("/workspace")
     cmd = [
@@ -104,6 +111,7 @@ def run_offline_grpo(
         "--nproc_per_node=8",
         "scripts/training/grpo/offline.py",
         config_path,
+        f"--dataset={dataset_path}",
         f"--model_name_or_path={model_path}",
         f"--output_dir={output_dir}",
         f"--seed={seed}",
@@ -113,4 +121,6 @@ def run_offline_grpo(
         cmd.append(f"--max_steps={max_steps}")
     proc = subprocess.run(cmd, check=False)
     volume.commit()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Halo Offline GRPO failed with exit code {proc.returncode}")
     return proc.returncode

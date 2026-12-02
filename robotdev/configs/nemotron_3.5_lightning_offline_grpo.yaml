@@ -9,9 +9,9 @@ moe_balancing: none
 # --- Parallelism (EP=8: 16 experts/rank, DP=8) ---
 expert_parallel_size: 8
 
-# --- Dataset: turn-expanded (prompt, completions, rewards) JSONL ---
-dataset:
-  - /mnt/halo/datasets/robotdev_offline_grpo_round1.jsonl
+# --- Dataset: turn-expanded (prompt, completions, rewards, tools) JSONL ---
+dataset: /mnt/halo/datasets/robotdev_offline_grpo_round1.jsonl
+tools_field: tools
 test_size: 0.05
 
 # --- Offline GRPO Hyperparameters ---

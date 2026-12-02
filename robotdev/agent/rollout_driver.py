@@ -138,26 +138,95 @@ def post_chat_completion(
 
 
 def _normalize_tool_calls(raw_calls: list[dict[str, Any]], turn_idx: int) -> list[dict[str, Any]]:
-    """Normalize OpenAI tool_calls into canonical Halo SFT/GRPO wire form (stringified JSON arguments)."""
+    """Normalize OpenAI tool_calls into canonical Halo SFT/GRPO wire form with deterministic call IDs.
+
+    Always overwrites provider-generated random call IDs (`call_t{turn_idx}_{idx}`) and canonicalizes
+    JSON object arguments (`sort_keys=True`) so multi-turn Offline GRPO prefix matching is exact.
+    """
     normalized: list[dict[str, Any]] = []
     for idx, tc in enumerate(raw_calls):
         fn = tc.get("function") or {}
         name = str(fn.get("name", "")).strip()
         raw_args = fn.get("arguments", "{}")
         if isinstance(raw_args, dict):
-            args_str = json.dumps(raw_args, ensure_ascii=True)
+            args_str = json.dumps(raw_args, sort_keys=True, ensure_ascii=True)
         elif isinstance(raw_args, str):
-            args_str = raw_args.strip() or "{}"
+            stripped = raw_args.strip() or "{}"
+            try:
+                parsed = json.loads(stripped)
+                args_str = json.dumps(parsed, sort_keys=True, ensure_ascii=True) if isinstance(parsed, dict) else stripped
+            except json.JSONDecodeError:
+                args_str = stripped
         else:
             args_str = "{}"
         normalized.append(
             {
-                "id": str(tc.get("id") or f"call_t{turn_idx}_{idx}"),
+                "id": f"call_t{turn_idx}_{idx}",
                 "type": "function",
                 "function": {"name": name, "arguments": args_str},
             }
         )
     return normalized
+
+
+def build_initial_messages(task_name: str, *, max_turns: int = 6) -> list[dict[str, Any]]:
+    """Build the canonical [system, user] opening messages for a Robot-Dev Agent episode."""
+    from robotdev.sim.tasks.registry import get_task
+
+    task = get_task(task_name)
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Develop and submit a verified real-time closed-loop controller (`policy.py`) for task `{task_name}` "
+                f"(robot: `{task.robot}`, pillar: {task.pillar}, control frequency: {int(task.control_hz)} Hz). "
+                f"You have at most {max_turns} tool-calling turns. Start by calling `inspect_task`."
+            ),
+        },
+    ]
+
+
+def build_inspect_task_prefix(
+    task_name: str,
+    *,
+    dev_seeds: list[int],
+    hidden_eval_seeds: list[int],
+    max_turns: int = 6,
+    device: str = "cuda:0",
+) -> list[dict[str, Any]]:
+    """Build the deterministic post-`inspect_task` prefix for Turn-2 coding GRPO branching."""
+    session = AgentEpisodeSession(
+        task_name=task_name,
+        dev_seeds=dev_seeds,
+        hidden_eval_seeds=hidden_eval_seeds,
+        max_turns=max_turns,
+        device=device,
+    )
+    tool_out = session.dispatch_tool("inspect_task", {})
+    messages = build_initial_messages(task_name, max_turns=max_turns)
+    messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_t0_0",
+                    "type": "function",
+                    "function": {"name": "inspect_task", "arguments": "{}"},
+                }
+            ],
+        }
+    )
+    messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_t0_0",
+            "name": "inspect_task",
+            "content": tool_out,
+        }
+    )
+    return messages
 
 
 def run_agent_episode(
@@ -170,34 +239,36 @@ def run_agent_episode(
     device: str = "cuda:0",
     episode_id: str | None = None,
     completion_fn: CompletionFn | None = None,
+    initial_messages: list[dict[str, Any]] | None = None,
+    initial_policy_code: str | None = None,
+    initial_dev_reports: list[dict[str, Any]] | None = None,
+    start_turn_idx: int = 0,
+    branch_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute one full multi-turn Robot-Dev Agent episode against an OpenAI-compatible model endpoint."""
+    """Execute one full or prefix-branched multi-turn Robot-Dev Agent episode."""
     session = AgentEpisodeSession(
         task_name=task_name,
         dev_seeds=dev_seeds,
         hidden_eval_seeds=hidden_eval_seeds,
         max_turns=max_turns,
         device=device,
+        current_policy=initial_policy_code,
+        turn_count=start_turn_idx,
+        dev_reports=list(initial_dev_reports or []),
     )
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": (
-                f"Develop and submit a verified real-time closed-loop controller (`policy.py`) for task `{task_name}` "
-                f"(robot: `{session.task.robot}`, pillar: {session.task.pillar}, control frequency: {int(session.task.control_hz)} Hz). "
-                f"You have at most {max_turns} tool-calling turns. Start by calling `inspect_task`."
-            ),
-        },
-    ]
+    if initial_messages is not None:
+        # Deep-copy via JSON round-trip so sibling branches never mutate a shared prefix.
+        messages: list[dict[str, Any]] = json.loads(json.dumps(initial_messages))
+    else:
+        messages = build_initial_messages(task_name, max_turns=max_turns)
 
     t_start = time.perf_counter()
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     api_errors: list[str] = []
     call_llm: CompletionFn = completion_fn or (lambda msgs, tools: post_chat_completion(endpoint, msgs, tools))
 
-    for turn_idx in range(max_turns):
+    for turn_idx in range(start_turn_idx, max_turns):
         if session.submitted:
             break
         try:
@@ -265,7 +336,7 @@ def run_agent_episode(
         auto_submitted = True
         session.submit()
 
-    return {
+    result: dict[str, Any] = {
         "episode_id": episode_id or f"{task_name}_{endpoint.model.split('/')[-1]}_{dev_seeds[0]}",
         "task_name": task_name,
         "robot": session.task.robot,
@@ -286,3 +357,6 @@ def run_agent_episode(
         "dev_reports": session.dev_reports,
         "final_eval_report": session.final_eval_report,
     }
+    if branch_metadata is not None:
+        result["branch_metadata"] = branch_metadata
+    return result
