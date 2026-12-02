@@ -33,23 +33,23 @@ merge_expert_lora_on_save: true
 
 # --- Attention & sequence ---
 packing: true
-max_length: 16384
+max_length: 32768
 
 # --- Training schedule ---
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
-gradient_accumulation_steps: 4
+gradient_accumulation_steps: 2
 num_train_epochs: 3.0
 
 # --- Optimizer & LR schedule ---
 learning_rate: 1.0e-04
 lr_scheduler_type: cosine
-warmup_steps: 20
+warmup_steps: 5
 
 # --- Checkpointing & evaluation ---
 save_strategy: epoch
 eval_strategy: steps
-eval_steps: 50
+eval_steps: 10
 save_total_limit: 2
 save_only_model: true
 output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft

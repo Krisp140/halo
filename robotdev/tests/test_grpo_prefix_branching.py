@@ -47,7 +47,7 @@ def test_offline_grpo_config_and_modal_launcher_signatures() -> None:
             fn_args[node.name] = [a.arg for a in node.args.args]
     assert "dataset_path" in fn_args["run_sft"]
     assert "dataset_path" in fn_args["run_offline_grpo"]
-    assert "--dataset={dataset_path}" in modal_src
+    assert '"dataset": dataset_path' in modal_src
 
 
 def test_offline_grpo_attaches_tools_and_canonicalizes_legacy_ids() -> None:
