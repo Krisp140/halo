@@ -149,8 +149,8 @@ class Policy:
             target_y = float(np.clip(p_pos[1] + p_r + 0.015, -0.25, defense_y - 0.05))
 
         target_x = float(np.clip(pred_x, 0.30, 0.64))
-        # Keep TCP at z=0.032 m so fingertips (~1 cm below TCP) sit at z~0.022 m: clear of floor, dead-on the 36 mm puck.
-        target_z = 0.032
+        # Keep TCP at z=0.038 m so fingertips (~1 cm below TCP + small gravity sag at full reach) clear the floor cleanly.
+        target_z = 0.038
 
         target = np.array([target_x, target_y, target_z], dtype=np.float64)
         q_arm = franka_ik_step(

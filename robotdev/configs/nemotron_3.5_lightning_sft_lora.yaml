@@ -6,9 +6,10 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 moe_balancing: bias_update
 
 # --- Dataset (override via CLI or Modal volume path once cold-start trajectories are baked) ---
-dataset:
-  - /mnt/halo/datasets/robotdev_sft_train.jsonl
+dataset: /mnt/halo/datasets/robotdev_sft_train.jsonl
 conversation_field: messages
+tools_field: tools
+train_on_completions_only: true
 test_size: 0.05
 
 # --- Parallelism & MoE precision ---
