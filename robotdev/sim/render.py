@@ -75,6 +75,8 @@ def draw_telemetry_hud(
     latency_cap_ms: float,
     contact_force_n: float,
     status_badge: str | None = None,
+    rate_label: str | None = None,
+    latency_label: str | None = None,
 ) -> np.ndarray:
     """Draw crisp, high-contrast real-time telemetry bars onto an RGB uint8 frame."""
     h, w, _ = frame_rgb.shape
@@ -93,14 +95,12 @@ def draw_telemetry_hud(
     draw.text((14, max(6, int(0.014 * h))), title, fill=(242, 246, 255, 255), font=font_lg)
     draw.text((14, max(24, int(0.044 * h))), subtitle, fill=(156, 178, 212, 255), font=font_sm)
 
-    rt_label = f"1.0x REAL-TIME | {int(round(control_hz))} Hz"
-    draw.text((w - max(250, int(0.32 * w)), max(10, int(0.022 * h))), rt_label, fill=(116, 232, 178, 255), font=font_sm)
+    rt_label = rate_label or f"1.0x REAL-TIME | {int(round(control_hz))} Hz"
+    rt_color = (255, 168, 92, 255) if rate_label and "VLM" in rate_label.upper() else (116, 232, 178, 255)
+    draw.text((w - max(250, int(0.34 * w)), max(10, int(0.022 * h))), rt_label, fill=rt_color, font=font_sm)
 
-    bottom_text = (
-        f"t = {sim_time:5.2f}s   |   "
-        f"policy = {latency_mean_ms:4.2f} ms (cap {latency_cap_ms:.1f} ms)   |   "
-        f"contact = {contact_force_n:5.1f} N"
-    )
+    lat_str = latency_label or f"policy = {latency_mean_ms:4.2f} ms (cap {latency_cap_ms:.1f} ms)"
+    bottom_text = f"t = {sim_time:5.2f}s   |   {lat_str}   |   contact = {contact_force_n:5.1f} N"
     draw.text((14, h - bot_h + max(8, int(0.018 * h))), bottom_text, fill=(235, 240, 248, 255), font=font_sm)
 
     if status_badge is not None:
@@ -127,6 +127,9 @@ def render_rollout_mp4(
     height: int = 540,
     target_fps: int = 50,
     label: str | None = None,
+    subtitle: str | None = None,
+    rate_label: str | None = None,
+    latency_label: str | None = None,
     camera: CameraSpec | None = None,
     device: str = "cuda:0",
     draw_hud: bool = True,
@@ -150,7 +153,7 @@ def render_rollout_mp4(
 
     robot_title = "Franka FR3" if task.robot == "franka" else "Bimanual i2rt YAM"
     hud_title = label or f"{task.name}  ({robot_title})"
-    hud_sub = f"Newton 1.8 SolverSteel  |  Pillar {task.pillar}  |  Seed {seed}"
+    hud_sub = subtitle or f"Newton 1.8 SolverSteel  |  Pillar {task.pillar}  |  Seed {seed}"
 
     frames: list[np.ndarray] = []
     frame_meta: list[tuple[float, float, float]] = []
@@ -217,6 +220,8 @@ def render_rollout_mp4(
                     latency_cap_ms=task.latency_cap_ms,
                     contact_force_n=cf_n,
                     status_badge=final_badge if i >= badge_start else None,
+                    rate_label=rate_label,
+                    latency_label=latency_label,
                 )
             writer.append_data(rgb)
     finally:
