@@ -188,6 +188,8 @@ def _cli() -> None:
     parser.add_argument("--seed-offset", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--max-tokens", type=int, default=8192)
+    parser.add_argument("--provider-ignore", nargs="*", default=None, help="OpenRouter upstream providers to ignore (e.g. 'Amazon Bedrock')")
+    parser.add_argument("--reasoning-effort", default=None, choices=["low", "medium", "high"], help="Optional OpenRouter reasoning effort")
     parser.add_argument("--min-sft-success", type=float, default=0.75)
     parser.add_argument("--whitecircle-api", action="store_true", help="Also score trajectories with the White Circle API")
     parser.add_argument("--device", default="cuda:0")
@@ -200,6 +202,8 @@ def _cli() -> None:
         api_key_env=args.api_key_env,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
+        provider_ignore=args.provider_ignore,
+        reasoning_effort=args.reasoning_effort,
     )
     summary = generate_sft_trajectories(
         endpoint,

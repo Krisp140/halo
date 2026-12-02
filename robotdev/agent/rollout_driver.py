@@ -50,6 +50,7 @@ class EndpointConfig:
     timeout_s: float = 120.0
     max_retries: int = 4
     extra_headers: tuple[tuple[str, str], ...] = ()
+    extra_body: tuple[tuple[str, Any], ...] = ()
 
     @classmethod
     def from_provider(
@@ -62,6 +63,8 @@ class EndpointConfig:
         temperature: float = 0.6,
         max_tokens: int = 4096,
         timeout_s: float = 120.0,
+        provider_ignore: list[str] | None = None,
+        reasoning_effort: str | None = None,
     ) -> EndpointConfig:
         """Build an EndpointConfig from a named provider preset (nebius, openrouter, baseten, vllm)."""
         key = provider.lower().strip()
@@ -69,8 +72,13 @@ class EndpointConfig:
             raise ValueError(f"Unknown provider {provider!r}; expected one of {sorted(PROVIDER_PRESETS)}")
         default_url, default_env = PROVIDER_PRESETS[key]
         extra: tuple[tuple[str, str], ...] = ()
+        extra_b: list[tuple[str, Any]] = []
         if key == "openrouter":
             extra = (("X-Title", "Halo-RobotDev-Agent"),)
+            if provider_ignore:
+                extra_b.append(("provider", {"ignore": list(provider_ignore)}))
+        if reasoning_effort:
+            extra_b.append(("reasoning", {"effort": reasoning_effort}))
         return cls(
             base_url=base_url or default_url,
             model=model,
@@ -79,6 +87,7 @@ class EndpointConfig:
             max_tokens=max_tokens,
             timeout_s=timeout_s,
             extra_headers=extra,
+            extra_body=tuple(extra_b),
         )
 
 
@@ -93,7 +102,7 @@ def post_chat_completion(
     """Send one OpenAI-compatible chat/completions request with exponential backoff retries."""
     api_key = os.environ.get(cfg.api_key_env, "")
     url = cfg.base_url.rstrip("/") + "/chat/completions"
-    body = {
+    body: dict[str, Any] = {
         "model": cfg.model,
         "messages": messages,
         "tools": tools,
@@ -102,6 +111,8 @@ def post_chat_completion(
         "top_p": cfg.top_p,
         "max_tokens": cfg.max_tokens,
     }
+    for bk, bv in cfg.extra_body:
+        body[bk] = bv
     headers = {"Content-Type": "application/json", "User-Agent": "halo-robotdev/1.0"}
     for hk, hv in cfg.extra_headers:
         headers[hk] = hv

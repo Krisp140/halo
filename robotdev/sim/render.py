@@ -191,6 +191,12 @@ def render_rollout_mp4(
             perturbation_fn=task.perturbation_fn,
             on_step_callback=_on_step,
         )
+        if not frames:
+            # Policy crashed on init or step 0: capture 1.5s of the initial scene with FAIL badge.
+            _capture(0.0, 0.0, 0.0)
+            for _ in range(max(1, int(round(1.5 * actual_fps)) - 1)):
+                frames.append(frames[0])
+                frame_meta.append(frame_meta[0])
     finally:
         viewer.close()
 
