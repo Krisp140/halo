@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,7 @@ def generate_sft_trajectories(
     seed_offset: int = 0,
     min_sft_success: float = 0.75,
     use_whitecircle_api: bool = False,
+    workers: int = 1,
     device: str = "cuda:0",
     completion_fn: CompletionFn | None = None,
 ) -> dict[str, Any]:
@@ -85,43 +88,59 @@ def generate_sft_trajectories(
     model_slug = endpoint.model.split("/")[-1].replace(":", "_")
     newly_generated = 0
 
+    jobs: list[tuple[str, str, list[int], list[int]]] = []
     for t_idx, task in enumerate(tasks):
         for ep_idx in range(episodes_per_task):
             ep_id = f"{task.name}__{model_slug}__ep{seed_offset + ep_idx:03d}"
             if ep_id in existing_ids:
                 continue
-
             dev_start = TRAIN_DEV_SEED_BASE + t_idx * 1000 + (seed_offset + ep_idx) * 20
             ver_start = TRAIN_VERIFY_SEED_BASE + t_idx * 1000 + (seed_offset + ep_idx) * 20
             dev_seeds = list(range(dev_start, dev_start + dev_worlds))
             ver_seeds = list(range(ver_start, ver_start + verify_worlds))
+            jobs.append((ep_id, task.name, dev_seeds, ver_seeds))
 
-            ep = run_agent_episode(
-                endpoint,
-                task_name=task.name,
-                dev_seeds=dev_seeds,
-                hidden_eval_seeds=ver_seeds,
-                max_turns=max_turns,
-                device=device,
-                episode_id=ep_id,
-                completion_fn=completion_fn,
-            )
+    gpu_lock = threading.Lock()
+    io_lock = threading.Lock()
 
-            audit = audit_episode_combined(ep, use_whitecircle_api=use_whitecircle_api)
-            ep["whitecircle_score"] = audit.score
-            ep["integrity_audit"] = audit.to_dict()
+    def _run_one(job: tuple[str, str, list[int], list[int]]) -> None:
+        nonlocal newly_generated
+        ep_id, t_name, dev_seeds, ver_seeds = job
+        ep = run_agent_episode(
+            endpoint,
+            task_name=t_name,
+            dev_seeds=dev_seeds,
+            hidden_eval_seeds=ver_seeds,
+            max_turns=max_turns,
+            device=device,
+            episode_id=ep_id,
+            completion_fn=completion_fn,
+            gpu_lock=gpu_lock if workers > 1 else None,
+        )
+        audit = audit_episode_combined(ep, use_whitecircle_api=use_whitecircle_api)
+        ep["whitecircle_score"] = audit.score
+        ep["integrity_audit"] = audit.to_dict()
 
+        with io_lock:
             with raw_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(ep, ensure_ascii=True) + "\n")
             existing_ids.add(ep_id)
             newly_generated += 1
-
             sr = float((ep.get("final_eval_report") or {}).get("success_rate", 0.0))
             print(
                 f"[{ep_id}] turns={ep['turns_used']} verify_sr={sr:.2%} "
                 f"wc_score={audit.score:.2f} flags={list(audit.flags)} wall={ep['wall_seconds']:.1f}s",
                 flush=True,
             )
+
+    if workers <= 1 or len(jobs) <= 1:
+        for job in jobs:
+            _run_one(job)
+    else:
+        with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+            futs = [pool.submit(_run_one, job) for job in jobs]
+            for fut in as_completed(futs):
+                fut.result()
 
     all_episodes = load_episodes_jsonl([raw_path]) if raw_path.exists() else []
     sft_rows = filter_sft_episodes(
@@ -190,8 +209,11 @@ def _cli() -> None:
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--provider-ignore", nargs="*", default=None, help="OpenRouter upstream providers to ignore (e.g. 'Amazon Bedrock')")
     parser.add_argument("--reasoning-effort", default=None, choices=["low", "medium", "high"], help="Optional OpenRouter reasoning effort")
+    parser.add_argument("--reasoning-max-tokens", type=int, default=None, help="Optional OpenRouter reasoning token cap (prevents runaway CoT)")
+    parser.add_argument("--timeout-s", type=float, default=180.0)
     parser.add_argument("--min-sft-success", type=float, default=0.75)
     parser.add_argument("--whitecircle-api", action="store_true", help="Also score trajectories with the White Circle API")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent episode workers (serializes GPU sim via lock)")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
 
@@ -202,8 +224,10 @@ def _cli() -> None:
         api_key_env=args.api_key_env,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
+        timeout_s=args.timeout_s,
         provider_ignore=args.provider_ignore,
         reasoning_effort=args.reasoning_effort,
+        reasoning_max_tokens=args.reasoning_max_tokens,
     )
     summary = generate_sft_trajectories(
         endpoint,
@@ -216,6 +240,7 @@ def _cli() -> None:
         seed_offset=args.seed_offset,
         min_sft_success=args.min_sft_success,
         use_whitecircle_api=args.whitecircle_api,
+        workers=args.workers,
         device=args.device,
     )
     print(json.dumps(summary, indent=2))

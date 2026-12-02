@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -65,6 +67,7 @@ class EndpointConfig:
         timeout_s: float = 120.0,
         provider_ignore: list[str] | None = None,
         reasoning_effort: str | None = None,
+        reasoning_max_tokens: int | None = None,
     ) -> EndpointConfig:
         """Build an EndpointConfig from a named provider preset (nebius, openrouter, baseten, vllm)."""
         key = provider.lower().strip()
@@ -77,8 +80,13 @@ class EndpointConfig:
             extra = (("X-Title", "Halo-RobotDev-Agent"),)
             if provider_ignore:
                 extra_b.append(("provider", {"ignore": list(provider_ignore)}))
+        reasoning_cfg: dict[str, Any] = {}
         if reasoning_effort:
-            extra_b.append(("reasoning", {"effort": reasoning_effort}))
+            reasoning_cfg["effort"] = reasoning_effort
+        if reasoning_max_tokens is not None and reasoning_max_tokens > 0:
+            reasoning_cfg["max_tokens"] = int(reasoning_max_tokens)
+        if reasoning_cfg:
+            extra_b.append(("reasoning", reasoning_cfg))
         return cls(
             base_url=base_url or default_url,
             model=model,
@@ -255,6 +263,7 @@ def run_agent_episode(
     initial_dev_reports: list[dict[str, Any]] | None = None,
     start_turn_idx: int = 0,
     branch_metadata: dict[str, Any] | None = None,
+    gpu_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     """Execute one full or prefix-branched multi-turn Robot-Dev Agent episode."""
     session = AgentEpisodeSession(
@@ -328,7 +337,9 @@ def run_agent_episode(
             except json.JSONDecodeError as exc:
                 tool_out = json.dumps({"status": "error", "message": f"Invalid JSON arguments for {name}: {exc}"})
             else:
-                tool_out = session.dispatch_tool(name, args)
+                lock_ctx = gpu_lock if (gpu_lock is not None and name in ("run_rollouts", "submit")) else nullcontext()
+                with lock_ctx:
+                    tool_out = session.dispatch_tool(name, args)
 
             messages.append(
                 {
@@ -345,7 +356,9 @@ def run_agent_episode(
     auto_submitted = False
     if not session.submitted:
         auto_submitted = True
-        session.submit()
+        lock_ctx = gpu_lock if gpu_lock is not None else nullcontext()
+        with lock_ctx:
+            session.submit()
 
     result: dict[str, Any] = {
         "episode_id": episode_id or f"{task_name}_{endpoint.model.split('/')[-1]}_{dev_seeds[0]}",
