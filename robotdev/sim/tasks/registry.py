@@ -13,6 +13,11 @@ from robotdev.sim.tasks.mvp_franka import (
     build_cluttered_pick_to_bin_specs,
     evaluate_cluttered_pick_to_bin,
 )
+from robotdev.sim.tasks.mvp_yam import (
+    REFERENCE_BIMANUAL_TRAY_LIFT_POLICY,
+    build_bimanual_tray_lift_specs,
+    evaluate_bimanual_tray_lift,
+)
 from robotdev.sim.tasks.pillar2_contact import (
     REFERENCE_PEG_IN_HOLE_POLICY,
     build_tight_peg_in_hole_specs,
@@ -23,6 +28,7 @@ from robotdev.sim.tasks.pillar3_reactive import (
     build_moving_puck_intercept_specs,
     evaluate_moving_puck_intercept,
 )
+from robotdev.sim.yam_env import YamBimanualSteelEnv
 
 
 @dataclass(frozen=True)
@@ -45,13 +51,36 @@ class TaskFamilySpec:
     reference_policy: str | None = None
     ground_mu: float = 0.8
 
-    def run(self, policy_source: str, seeds: list[int], *, device: str = "cuda:0") -> RolloutReport:
+    def build_env(
+        self,
+        seeds: list[int],
+        *,
+        device: str = "cuda:0",
+        hide_visuals: bool = True,
+    ) -> FrankaSteelEnv | YamBimanualSteelEnv:
         specs = self.build_specs(seeds)
-        if self.robot != "franka":
-            raise NotImplementedError(f"Robot {self.robot!r} environment runner not yet wired")
-        env = FrankaSteelEnv(
-            specs, control_hz=self.control_hz, substeps=self.substeps, ground_mu=self.ground_mu, device=device
-        )
+        if self.robot == "franka":
+            return FrankaSteelEnv(
+                specs,
+                control_hz=self.control_hz,
+                substeps=self.substeps,
+                ground_mu=self.ground_mu,
+                device=device,
+                hide_visuals=hide_visuals,
+            )
+        if self.robot == "yam":
+            return YamBimanualSteelEnv(
+                specs,
+                control_hz=self.control_hz,
+                substeps=self.substeps,
+                ground_mu=self.ground_mu,
+                device=device,
+                hide_visuals=hide_visuals,
+            )
+        raise ValueError(f"Unsupported robot {self.robot!r}")
+
+    def run(self, policy_source: str, seeds: list[int], *, device: str = "cuda:0") -> RolloutReport:
+        env = self.build_env(seeds, device=device, hide_visuals=True)
         return env.run_policy(
             policy_source,
             task_name=self.name,
@@ -129,6 +158,28 @@ TASK_REGISTRY: dict[str, TaskFamilySpec] = {
         evaluator=evaluate_moving_puck_intercept,
         reference_policy=REFERENCE_PUCK_INTERCEPT_POLICY,
         ground_mu=0.02,
+    ),
+    "bimanual_tray_lift": TaskFamilySpec(
+        name="bimanual_tray_lift",
+        pillar=1,
+        robot="yam",
+        split="train",
+        control_hz=50.0,
+        substeps=4,
+        episode_seconds=6.5,
+        latency_cap_ms=5.0,
+        force_limits=ForceLimits(max_contact_force_n=200.0, max_joint_force_n=300.0, max_object_speed_mps=3.5),
+        description=(
+            "Use both i2rt YAM arms synchronously to grasp opposite ends of a wide rigid tray, lift it level "
+            "(<= 12 deg tilt), carry it over to the raised target_platform, and place it gently to rest."
+        ),
+        obs_schema_summary=(
+            "left/right: {q[8], qd[8], ee_pos[3], ee_quat[4], ee_vel[3], gripper_width, base_pos[3], ee_contact_force[3]}; "
+            "objects: tray, target_platform; goal: {type: 'bimanual_tray_transfer', platform_center, platform_top_z, max_tilt_deg}"
+        ),
+        build_specs=build_bimanual_tray_lift_specs,
+        evaluator=evaluate_bimanual_tray_lift,
+        reference_policy=REFERENCE_BIMANUAL_TRAY_LIFT_POLICY,
     ),
 }
 

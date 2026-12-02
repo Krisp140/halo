@@ -24,6 +24,7 @@ ALLOWED_POLICY_IMPORTS: frozenset[str] = frozenset(
         "functools",
         "itertools",
         "robotdev.sim.robot_api",
+        "robotdev.sim.yam_api",
     }
 )
 

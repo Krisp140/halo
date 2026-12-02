@@ -37,6 +37,32 @@ Entrypoint:
   Every step(obs) call must finish in < 5.0 ms (real-time 50-100 Hz closed-loop control).
 """.strip()
 
+YAM_API_QUICKREF = """
+Available imports in policy.py (strict allowlist):
+  math, numpy, typing, dataclasses, collections, functools, itertools, robotdev.sim.yam_api
+
+robotdev.sim.yam_api helpers (all pure NumPy, <0.25 ms/step for both arms):
+  - YAM_LEFT_BASE_POS = [0.0, +0.26, 0.0], YAM_RIGHT_BASE_POS = [0.0, -0.26, 0.0]
+  - YAM_HOME_Q: np.ndarray (8,) home joint configuration per arm [j1..j6, left_finger, right_finger]
+  - YAM_JOINT_LOWER, YAM_JOINT_UPPER, YAM_VEL_LIMIT: np.ndarray (8,)
+  - YAM_FORWARD_EE_QUAT: gripper approach +X, jaw opening +/-Y
+  - YAM_DOWNWARD_X_EE_QUAT: gripper approach straight down (-Z), jaw opening +/-X (74 mm max opening)
+  - YAM_DOWNWARD_Y_EE_QUAT: gripper approach straight down (-Z), jaw opening +/-Y (74 mm max opening)
+  - yam_fk(q, base_pos=YAM_LEFT_BASE_POS) -> (tcp_pos[3], link6_quat[4])
+  - yam_jacobian(q, base_pos=YAM_LEFT_BASE_POS) -> (6, 6)
+  - yam_ik_step(q, target_pos, target_quat=None, base_pos=YAM_LEFT_BASE_POS, pos_gain=1.5, rot_gain=1.0,
+                damping=0.05, max_step_rad=0.18, nullspace_q=YAM_HOME_Q) -> q_arm (6,)
+  - make_bimanual_yam_action(left_q_arm6, left_gripper, right_q_arm6, right_gripper) -> np.ndarray (16,)
+
+Geometry note:
+  - YAM rubber finger pads extend ~4.0 cm below TCP (obs['left']['ee_pos'] / obs['right']['ee_pos']) along approach axis.
+    When pointing downward, keep target TCP z >= surface_z + 0.044 m so fingertips clear the tabletop/platform cleanly.
+
+Entrypoint:
+  Define `class Policy:` with `def step(self, obs): -> np.ndarray(16,)` (or dict with 'left'/'right').
+  Every step(obs) call must finish in < 5.0 ms (real-time 50-100 Hz closed-loop bimanual control).
+""".strip()
+
 
 @dataclass
 class AgentEpisodeSession:
@@ -86,7 +112,7 @@ class AgentEpisodeSession:
             "obs_schema": self.task.obs_schema_summary,
             "sample_scene_objects": sample_objects,
             "sample_goal": sample_spec.goal,
-            "robot_api": ROBOT_API_QUICKREF,
+            "robot_api": YAM_API_QUICKREF if self.task.robot == "yam" else ROBOT_API_QUICKREF,
         }
         return json.dumps(payload, indent=2)
 

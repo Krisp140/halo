@@ -164,6 +164,7 @@ from robotdev.sim.robot_api import (
     FRANKA_HOME_Q,
     franka_ik_step,
     make_joint_action,
+    quat_to_rot,
 )
 
 
@@ -175,6 +176,7 @@ class Policy:
         self.timer = 0.0
         self.lift_xy = None
         self.xy_trim = np.zeros(2, dtype=np.float64)
+        self.lock_ee_xy = None
 
     def step(self, obs):
         q = obs["q"]
@@ -183,6 +185,10 @@ class Policy:
         peg = obs["objects"]["peg"]
         peg_pos = peg["pos"]
         peg_half_h = float(peg["half_extents"][1])
+        peg_axis = quat_to_rot(peg["quat"])[:, 2]
+        if peg_axis[2] < 0.0:
+            peg_axis = -peg_axis
+        peg_tip = peg_pos - peg_half_h * peg_axis
         sock = np.array(obs["goal"]["socket_center"], dtype=np.float64)
         sock_depth = float(obs["goal"]["socket_depth"])
 
@@ -237,24 +243,26 @@ class Policy:
                 self.phase = "align"
                 self.timer = 0.0
         elif self.phase == "align":
-            # Smooth anchored integral trim around sock[:2] (no sudden XY jerks that roll the cylinder).
-            peg_err_xy = sock[:2] - peg_pos[:2]
-            self.xy_trim = np.clip(self.xy_trim + 1.2 * dt * peg_err_xy, -0.015, 0.015)
+            # Align the actual bottom tip of the peg dead over sock[:2] (compensates any slight in-hand tilt!).
+            tip_err_xy = sock[:2] - peg_tip[:2]
+            self.xy_trim = np.clip(self.xy_trim + 1.5 * dt * tip_err_xy, -0.025, 0.025)
             cmd_xy = sock[:2] + self.xy_trim
             target = np.array([cmd_xy[0], cmd_xy[1], align_z], dtype=np.float64)
             gripper = 0.0
             max_step = 0.045
             self.timer += dt
-            if (np.linalg.norm(peg_err_xy) < 0.0025 and abs(ee[2] - align_z) < 0.010) or self.timer > 1.3:
+            if (np.linalg.norm(tip_err_xy) < 0.002 and abs(ee[2] - align_z) < 0.010) or self.timer > 1.3:
+                self.lock_ee_xy = cmd_xy.copy()
                 self.phase = "insert"
                 self.timer = 0.0
         elif self.phase == "insert":
-            # Descend gently straight into the tight socket using locked alignment trim.
+            # Descend straight into the tight socket with micro-spiral compliance if contact rises.
             self.timer += dt
-            wiggle = 0.0012 if obs["contact_force_norm"] > 25.0 else 0.0
-            wx = wiggle * np.cos(8.0 * self.timer)
-            wy = wiggle * np.sin(8.0 * self.timer)
-            cmd_xy = sock[:2] + self.xy_trim + np.array([wx, wy])
+            base_xy = self.lock_ee_xy if self.lock_ee_xy is not None else sock[:2]
+            wiggle = 0.0018 if obs["contact_force_norm"] > 22.0 else 0.0
+            wx = wiggle * np.cos(10.0 * self.timer)
+            wy = wiggle * np.sin(10.0 * self.timer)
+            cmd_xy = base_xy + np.array([wx, wy])
             target = np.array([cmd_xy[0], cmd_xy[1], insert_z], dtype=np.float64)
             gripper = 0.0
             max_step = 0.035
@@ -281,7 +289,7 @@ class Policy:
             damping=0.05,
             max_step_rad=max_step,
             nullspace_q=FRANKA_HOME_Q,
-            nullspace_gain=0.05,
+            nullspace_gain=0.0 if self.phase in ("align", "insert") else 0.05,
         )
         return make_joint_action(q_arm, gripper)
 '''

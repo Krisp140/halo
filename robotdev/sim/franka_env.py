@@ -534,6 +534,7 @@ class FrankaSteelEnv:
         latency_cap_ms: float = 5.0,
         force_limits: ForceLimits | None = None,
         perturbation_fn: Callable[[FrankaSteelEnv, int, float], None] | None = None,
+        on_step_callback: Callable[[FrankaSteelEnv, int, list[dict[str, Any]], dict[str, np.ndarray], LatencyStats], None] | None = None,
     ) -> RolloutReport:
         """Run an untrusted policy.py through the sandboxed real-time runner across all worlds."""
         import time
@@ -571,6 +572,8 @@ class FrankaSteelEnv:
                 obs_list, step_forces = self.step(actions, current_obs=obs_list)
                 peak_contact = np.maximum(peak_contact, step_forces["contact_force_n"])
                 peak_joint = np.maximum(peak_joint, step_forces["joint_force_n"])
+                if on_step_callback is not None:
+                    on_step_callback(self, step_idx, obs_list, step_forces, runner.stats)
 
                 for w, obs in enumerate(obs_list):
                     for obj in obs["objects"].values():
