@@ -22,8 +22,6 @@ image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
     .entrypoint([])
     .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
-    .add_local_dir("robotdev/configs", "/workspace/robotdev/configs")
-    .add_local_file("robotdev/data/whitecircle_policies.json", "/workspace/robotdev/data/whitecircle_policies.json")
     .env(
         {
             "PYTHONPATH": "/workspace",
@@ -36,6 +34,8 @@ image = (
             "HALO_DATA_ROOT": "/mnt/halo",
         }
     )
+    .add_local_dir("robotdev/configs", "/workspace/robotdev/configs")
+    .add_local_file("robotdev/data/whitecircle_policies.json", "/workspace/robotdev/data/whitecircle_policies.json")
 )
 
 volume = modal.Volume.from_name("halo-robotdev-runs", create_if_missing=True, version=2)

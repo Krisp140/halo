@@ -40,6 +40,69 @@ def compute_episode_reward(
     return round(sim_success * wc, 6)
 
 
+def _tool_call_has_valid_json_object(tc: dict[str, Any]) -> bool:
+    """Return True iff `tc['function']['arguments']` is a JSON object (dict) or string parsing to a dict.
+
+    Halo's `halo/data/conversation.py:parse_tool_call_arguments` rejects any tool call whose
+    arguments do not parse into a JSON object.
+    """
+    fn = tc.get("function") or {}
+    raw = fn.get("arguments", "{}")
+    if isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    stripped = raw.strip()
+    if not stripped:
+        return True
+    try:
+        return isinstance(json.loads(stripped), dict)
+    except json.JSONDecodeError:
+        return False
+
+
+def has_valid_json_tool_calls(messages: list[dict[str, Any]]) -> bool:
+    """Return True iff every tool call in `messages` has valid JSON-object arguments."""
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                if not _tool_call_has_valid_json_object(tc):
+                    return False
+    return True
+
+
+def sanitize_sft_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip truncated invalid-JSON tool turns and empty no-tool retry turns before Halo SFT export.
+
+    Drops only `(assistant_bad_json, matching_tool_error)` pairs and empty `(assistant_no_tool,
+    re-prompt_user)` pairs, then re-canonicalizes deterministic tool call IDs so the remaining
+    trajectory is 100% valid for Halo's chat template and teaches clean tool use.
+    """
+    cleaned: list[dict[str, Any]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        role = msg.get("role")
+        if role == "assistant":
+            tcs = msg.get("tool_calls") or []
+            if tcs and not all(_tool_call_has_valid_json_object(tc) for tc in tcs):
+                # Skip this truncated assistant turn and all immediately following tool responses for it.
+                i += 1
+                while i < n and messages[i].get("role") == "tool":
+                    i += 1
+                continue
+            if not tcs and not str(msg.get("content") or "").strip():
+                # Skip empty assistant turn (e.g. token-capped thinking) + following tool-nudge user turn.
+                i += 1
+                if i < n and messages[i].get("role") == "user" and "Please invoke one of the available tools" in str(messages[i].get("content") or ""):
+                    i += 1
+                continue
+        cleaned.append(msg)
+        i += 1
+    return canonicalize_message_tool_call_ids(cleaned)
+
+
 def filter_sft_episodes(
     episodes: list[dict[str, Any]],
     *,
@@ -75,6 +138,9 @@ def filter_sft_episodes(
 
         messages = ep.get("messages")
         if not messages or not any(m.get("role") == "assistant" for m in messages):
+            continue
+        messages = sanitize_sft_messages(messages)
+        if not any(m.get("role") == "assistant" for m in messages) or not has_valid_json_tool_calls(messages):
             continue
 
         if deduplicate_policy:
@@ -190,6 +256,9 @@ def build_turn_expanded_offline_grpo_rows(
                 continue
             prefix = messages[:idx]
             if not prefix:
+                continue
+            # Halo's render_offline_grpo_row rejects any malformed JSON tool call in prompt or completion.
+            if not has_valid_json_tool_calls(prefix) or not has_valid_json_tool_calls([msg]):
                 continue
             key = json.dumps(prefix, sort_keys=True, ensure_ascii=True)
             prefix_lookup[key] = prefix
