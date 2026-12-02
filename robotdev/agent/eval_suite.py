@@ -98,6 +98,13 @@ def evaluate_model_suite(
             "integrity_flags": list(audit.flags),
         }
         per_task_rows.append(row)
+        print(
+            f"[eval {idx + 1}/{len(tasks)}] {task.name:38s} | turns={ep['turns_used']} "
+            f"att1={attempt1_sr:.1%} hidden={final_sr:.1%} wc={audit.score:.2f} "
+            f"lat={'OK' if row['latency_passed'] else 'FAIL'}({row['latency_mean_ms']}ms) "
+            f"flags={row['integrity_flags']} wall={ep['wall_seconds']:.1f}s",
+            flush=True,
+        )
 
     n = len(per_task_rows)
     mean_attempt1 = round(sum(r["attempt1_dev_sr"] for r in per_task_rows) / n, 4)
@@ -142,6 +149,7 @@ def _cli() -> None:
     parser.add_argument("--hidden-worlds", type=int, default=8)
     parser.add_argument("--max-turns", type=int, default=6)
     parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--whitecircle-api", action="store_true")
     parser.add_argument("--out-dir", default="/data/halo-robotdev/evals/latest")
     parser.add_argument("--device", default="cuda:0")
@@ -153,6 +161,7 @@ def _cli() -> None:
         base_url=args.base_url,
         api_key_env=args.api_key_env,
         temperature=args.temperature,
+        max_tokens=args.max_tokens,
     )
     summary = evaluate_model_suite(
         endpoint,

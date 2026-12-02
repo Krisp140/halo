@@ -187,6 +187,7 @@ def _cli() -> None:
     parser.add_argument("--max-turns", type=int, default=6)
     parser.add_argument("--seed-offset", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.6)
+    parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--min-sft-success", type=float, default=0.75)
     parser.add_argument("--whitecircle-api", action="store_true", help="Also score trajectories with the White Circle API")
     parser.add_argument("--device", default="cuda:0")
@@ -198,6 +199,7 @@ def _cli() -> None:
         base_url=args.base_url,
         api_key_env=args.api_key_env,
         temperature=args.temperature,
+        max_tokens=args.max_tokens,
     )
     summary = generate_sft_trajectories(
         endpoint,

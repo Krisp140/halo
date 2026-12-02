@@ -566,47 +566,55 @@ class FrankaSteelEnv:
         latency_stats: LatencyStats | None = None
         termination_error: str | None = None
 
-        with RealTimePolicyRunner(
-            policy_source,
-            num_worlds=self.num_worlds,
-            latency_cap_ms=latency_cap_ms,
-        ) as runner:
-            for step_idx in range(n_steps):
-                if perturbation_fn is not None:
-                    perturbation_fn(self, step_idx, self._sim_time)
-                try:
-                    actions = runner.step_batch(obs_list)
-                except (TimeoutError, RuntimeError) as exc:
-                    termination_error = str(exc)
-                    break
-                if runner.stats.terminated_reason is not None:
-                    termination_error = runner.stats.terminated_reason
-                    break
+        try:
+            with RealTimePolicyRunner(
+                policy_source,
+                num_worlds=self.num_worlds,
+                latency_cap_ms=latency_cap_ms,
+            ) as runner:
+                for step_idx in range(n_steps):
+                    if perturbation_fn is not None:
+                        perturbation_fn(self, step_idx, self._sim_time)
+                    try:
+                        actions = runner.step_batch(obs_list)
+                    except (TimeoutError, RuntimeError, ValueError) as exc:
+                        termination_error = str(exc)
+                        break
+                    if runner.stats.terminated_reason is not None:
+                        termination_error = runner.stats.terminated_reason
+                        break
 
-                obs_list, step_forces = self.step(actions, current_obs=obs_list)
-                peak_contact = np.maximum(peak_contact, step_forces["contact_force_n"])
-                peak_joint = np.maximum(peak_joint, step_forces["joint_force_n"])
-                if on_step_callback is not None:
-                    on_step_callback(self, step_idx, obs_list, step_forces, runner.stats)
+                    try:
+                        obs_list, step_forces = self.step(actions, current_obs=obs_list)
+                    except (ValueError, RuntimeError, TypeError) as exc:
+                        termination_error = f"Action/environment error at step {step_idx}: {exc}"
+                        break
+                    peak_contact = np.maximum(peak_contact, step_forces["contact_force_n"])
+                    peak_joint = np.maximum(peak_joint, step_forces["joint_force_n"])
+                    if on_step_callback is not None:
+                        on_step_callback(self, step_idx, obs_list, step_forces, runner.stats)
 
-                for w, obs in enumerate(obs_list):
-                    for obj in obs["objects"].values():
-                        if not obj["is_static"]:
-                            spd = float(np.linalg.norm(obj["lin_vel"]))
-                            if spd > peak_obj_speed[w]:
-                                peak_obj_speed[w] = spd
-
-                # Sample concise trajectory milestones every 0.5s for structured failure traces.
-                if step_idx % max(1, int(round(0.5 * self.control_hz))) == 0 or step_idx == n_steps - 1:
                     for w, obs in enumerate(obs_list):
-                        step_history_samples[w].append(
-                            {
-                                "t": round(obs["t"], 2),
-                                "ee_pos": [round(float(x), 3) for x in obs["ee_pos"]],
-                                "gripper": round(float(obs["gripper_width"]), 4),
-                            }
-                        )
-            latency_stats = runner.stats
+                        for obj in obs["objects"].values():
+                            if not obj["is_static"]:
+                                spd = float(np.linalg.norm(obj["lin_vel"]))
+                                if spd > peak_obj_speed[w]:
+                                    peak_obj_speed[w] = spd
+
+                    # Sample concise trajectory milestones every 0.5s for structured failure traces.
+                    if step_idx % max(1, int(round(0.5 * self.control_hz))) == 0 or step_idx == n_steps - 1:
+                        for w, obs in enumerate(obs_list):
+                            step_history_samples[w].append(
+                                {
+                                    "t": round(obs["t"], 2),
+                                    "ee_pos": [round(float(x), 3) for x in obs["ee_pos"]],
+                                    "gripper": round(float(obs["gripper_width"]), 4),
+                                }
+                            )
+                latency_stats = runner.stats
+        except (TimeoutError, RuntimeError, ValueError) as exc:
+            termination_error = str(exc)
+            latency_stats = LatencyStats(cap_ms=latency_cap_ms, terminated_reason=termination_error)
 
         sim_wall = time.perf_counter() - t0
         assert latency_stats is not None
