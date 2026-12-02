@@ -6,7 +6,7 @@ update this file in the same commit as the manifest, and state no number here th
 ## Track
 
 - Track: ft-nemotron
-- Model: <!-- TBD after Option A (NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) vs Option B evaluation -->
+- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category (optimization tracks): <!-- N/A (post-training track) -->
 - Reference row (optimization tracks): <!-- N/A (post-training track) -->
 - Best-use tracks: white-circle, modal, nebius, openrouter, baseten, lovable

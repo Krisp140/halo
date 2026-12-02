@@ -1,0 +1,116 @@
+# Copyright 2026 White Circle Halo Competition Participants
+# SPDX-License-Identifier: Apache-2.0
+"""Modal launcher for Halo 1.3.0 SFT LoRA and Iterative Offline GRPO on Nemotron 3.5 Lightning (EP=8).
+
+Usage (from repo root):
+  modal run robotdev/modal_jobs/train_halo.py::run_sft --dataset-path /mnt/halo/datasets/robotdev_sft_train.jsonl
+  modal run robotdev/modal_jobs/train_halo.py::run_offline_grpo --dataset-path /mnt/halo/datasets/robotdev_grpo_r1.jsonl
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import modal
+
+app = modal.App("halo-robotdev-nemotron-3.5-lightning")
+
+# Use Halo 1.3.0 Hopper image on H200:8 (141 GB/GPU; Nemotron-3.5-Lightning EP8 LoRA/GRPO uses ~45-66 GB/GPU).
+image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
+    .entrypoint([])
+    .run_commands("pip install --upgrade 'whitehalo==1.3.0'")
+    .add_local_dir("robotdev/configs", "/workspace/robotdev/configs")
+    .add_local_file("robotdev/data/whitecircle_policies.json", "/workspace/robotdev/data/whitecircle_policies.json")
+    .env(
+        {
+            "PYTHONPATH": "/workspace",
+            "HALO_IN_CONTAINER": "1",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+            "TMPDIR": "/mnt/halo/tmp",
+            "HALO_DATA_ROOT": "/mnt/halo",
+        }
+    )
+)
+
+volume = modal.Volume.from_name("halo-robotdev-runs", create_if_missing=True, version=2)
+
+
+def _ensure_volume_dirs() -> None:
+    for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "datasets"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+
+
+@app.function(
+    image=image,
+    gpu="H200:8",
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=12 * 3600,
+)
+def run_sft(
+    config_path: str = "/workspace/robotdev/configs/nemotron_3.5_lightning_sft_lora.yaml",
+    output_dir: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft",
+    max_steps: int = -1,
+    seed: int = 42,
+) -> int:
+    """Run Halo 1.3.0 EP8 LoRA SFT on Nemotron 3.5 Lightning (folds adapters on save)."""
+    import os
+    import subprocess
+
+    _ensure_volume_dirs()
+    os.chdir("/workspace")
+    cmd = [
+        "torchrun",
+        "--nproc_per_node=8",
+        "scripts/training/sft.py",
+        config_path,
+        f"--output_dir={output_dir}",
+        f"--seed={seed}",
+        "--report_to=none",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    proc = subprocess.run(cmd, check=False)
+    volume.commit()
+    return proc.returncode
+
+
+@app.function(
+    image=image,
+    gpu="H200:8",
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=12 * 3600,
+)
+def run_offline_grpo(
+    config_path: str = "/workspace/robotdev/configs/nemotron_3.5_lightning_offline_grpo.yaml",
+    model_path: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft",
+    output_dir: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-grpo-r1",
+    max_steps: int = -1,
+    seed: int = 42,
+) -> int:
+    """Run one round of Halo 1.3.0 EP8 Iterative Offline GRPO on turn-expanded robot-dev trajectories."""
+    import os
+    import subprocess
+
+    _ensure_volume_dirs()
+    os.chdir("/workspace")
+    cmd = [
+        "torchrun",
+        "--nproc_per_node=8",
+        "scripts/training/grpo/offline.py",
+        config_path,
+        f"--model_name_or_path={model_path}",
+        f"--output_dir={output_dir}",
+        f"--seed={seed}",
+        "--report_to=none",
+    ]
+    if max_steps > 0:
+        cmd.append(f"--max_steps={max_steps}")
+    proc = subprocess.run(cmd, check=False)
+    volume.commit()
+    return proc.returncode
