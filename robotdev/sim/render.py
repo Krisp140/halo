@@ -185,6 +185,7 @@ def render_rollout_mp4(
             evaluator=task.evaluator,
             latency_cap_ms=task.latency_cap_ms,
             force_limits=task.force_limits,
+            perturbation_fn=task.perturbation_fn,
             on_step_callback=_on_step,
         )
     finally:

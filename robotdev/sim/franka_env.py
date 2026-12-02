@@ -379,6 +379,20 @@ class FrankaSteelEnv:
         wp.synchronize()
         return self.get_observations()
 
+    def apply_object_velocity_impulse(self, obj_name: str, delta_vel_by_world: list[tuple[float, float, float]]) -> None:
+        """Apply a physically clean mid-episode linear velocity impulse to a dynamic object across worlds."""
+        qd = self.state_0.joint_qd.numpy().copy()
+        for w, dv in enumerate(delta_vel_by_world):
+            dyn_map = self.dynamic_body_maps[w]
+            if obj_name not in dyn_map:
+                continue
+            b_global = self._body_offsets[w] + dyn_map[obj_name]
+            qd_start = self._body_to_qd_start[b_global]
+            qd[qd_start : qd_start + 3] += np.asarray(dv, dtype=np.float32)
+        wp.copy(self.state_0.joint_qd, wp.array(qd, dtype=wp.float32, device=self.device))
+        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        wp.synchronize()
+
     def _compute_world_forces(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return per-world (robot_contact_force_norm[W], ee_contact_force[W,3], max_joint_force[W])."""
         robot_contact_norm = np.zeros(self.num_worlds, dtype=np.float64)
