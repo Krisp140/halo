@@ -1,0 +1,94 @@
+# Copyright 2026 White Circle Halo Competition Participants
+# SPDX-License-Identifier: Apache-2.0
+"""Modal vLLM 0.32.0 OpenAI-compatible server for Halo-trained Nemotron-3.5-Lightning checkpoints.
+
+Serves any folded Halo checkpoint on Volume `halo-robotdev-runs` using Halo's verified
+`nemotron-h.md` serving flags (`--trust-remote-code --mamba-ssm-cache-dtype float32
+--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser nemotron_v3`).
+
+Usage:
+  modal deploy robotdev/modal_jobs/serve_vllm.py
+  # or override checkpoint path:
+  CHECKPOINT_SUBPATH=checkpoints/nemotron-3.5-lightning-robotdev-sft modal deploy robotdev/modal_jobs/serve_vllm.py
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import modal
+
+app = modal.App("halo-robotdev-vllm-server")
+
+CHECKPOINT_SUBPATH = os.environ.get("CHECKPOINT_SUBPATH", "checkpoints/nemotron-3.5-lightning-robotdev-sft")
+SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "nemotron-3.5-lightning-robotdev")
+
+vllm_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0")
+    .entrypoint([])
+    .env(
+        {
+            "HF_HOME": "/mnt/halo/hf",
+            "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+        }
+    )
+)
+
+volume = modal.Volume.from_name("halo-robotdev-runs", create_if_missing=True, version=2)
+
+
+def _resolve_checkpoint_dir(root: Path) -> Path:
+    """Resolve either a direct HF model dir or the latest `checkpoint-*` subdir inside it."""
+    if (root / "config.json").exists():
+        return root
+    ckpts = sorted(
+        (p for p in root.glob("checkpoint-*") if p.is_dir() and (p / "config.json").exists()),
+        key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
+    )
+    if ckpts:
+        return ckpts[-1]
+    raise FileNotFoundError(f"No HuggingFace checkpoint with config.json found under {root}")
+
+
+@app.function(
+    image=vllm_image,
+    gpu="H200:2",
+    volumes={"/mnt/halo": volume},
+    scaledown_window=15 * 60,
+    timeout=30 * 60,
+    max_containers=1,
+)
+@modal.concurrent(max_inputs=16)
+@modal.web_server(port=8000, startup_timeout=15 * 60)
+def serve() -> None:
+    volume.reload()
+    ckpt_dir = _resolve_checkpoint_dir(Path("/mnt/halo") / CHECKPOINT_SUBPATH)
+    print(f"[serve_vllm] Serving checkpoint {ckpt_dir} as {SERVED_MODEL_NAME}", flush=True)
+    cmd = [
+        "vllm",
+        "serve",
+        str(ckpt_dir),
+        "--served-model-name",
+        SERVED_MODEL_NAME,
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--tensor-parallel-size",
+        "2",
+        "--trust-remote-code",
+        "--mamba-ssm-cache-dtype",
+        "float32",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "qwen3_coder",
+        "--reasoning-parser",
+        "nemotron_v3",
+        "--max-model-len",
+        "65536",
+        "--gpu-memory-utilization",
+        "0.90",
+    ]
+    subprocess.Popen(cmd)
