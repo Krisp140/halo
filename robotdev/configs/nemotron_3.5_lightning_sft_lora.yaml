@@ -31,7 +31,7 @@ merge_expert_lora_on_save: true
 
 # --- Attention & sequence ---
 packing: true
-max_length: 24576
+max_length: 32768
 
 # --- Training schedule ---
 per_device_train_batch_size: 1
