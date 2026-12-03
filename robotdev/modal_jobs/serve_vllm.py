@@ -28,6 +28,7 @@ SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "nemotron-3.5-lightning-
 vllm_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0", add_python="3.12")
     .entrypoint([])
+    .run_commands("/usr/local/bin/python3 -m pip install --no-cache-dir 'typing_extensions>=4.14' 'aiohttp>=3.12'")
     .env(
         {
             "HF_HOME": "/mnt/halo/hf",
@@ -55,6 +56,20 @@ def _resolve_checkpoint_dir(subpath: str) -> str:
     raise FileNotFoundError(f"No HuggingFace checkpoint with config.json found under {root}")
 
 
+def _find_vllm_bin() -> str:
+    import shutil
+
+    for candidate in (
+        shutil.which("vllm"),
+        "/opt/venv/bin/vllm",
+        "/usr/local/bin/vllm",
+        "/usr/bin/vllm",
+    ):
+        if candidate and Path(candidate).exists():
+            return candidate
+    raise FileNotFoundError("Could not locate `vllm` binary inside halo:vllm-0.32.0 image")
+
+
 @app.function(
     image=vllm_image,
     gpu="H200:1",
@@ -68,9 +83,10 @@ def _resolve_checkpoint_dir(subpath: str) -> str:
 def serve() -> None:
     volume.reload()
     ckpt_dir = _resolve_checkpoint_dir(CHECKPOINT_SUBPATH)
-    print(f"[serve_vllm] Serving checkpoint {ckpt_dir} as {SERVED_MODEL_NAME}", flush=True)
+    vllm_bin = _find_vllm_bin()
+    print(f"[serve_vllm] Serving checkpoint {ckpt_dir} as {SERVED_MODEL_NAME} via {vllm_bin}", flush=True)
     cmd = [
-        "vllm",
+        vllm_bin,
         "serve",
         str(ckpt_dir),
         "--served-model-name",
