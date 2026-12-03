@@ -26,7 +26,7 @@ CHECKPOINT_SUBPATH = os.environ.get("CHECKPOINT_SUBPATH", "checkpoints/nemotron-
 SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "nemotron-3.5-lightning-robotdev")
 
 vllm_image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0")
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0", add_python="3.12")
     .entrypoint([])
     .env(
         {
@@ -39,16 +39,19 @@ vllm_image = (
 volume = modal.Volume.from_name("halo-robotdev-runs", create_if_missing=True, version=2)
 
 
-def _resolve_checkpoint_dir(root: Path) -> Path:
-    """Resolve either a direct HF model dir or the latest `checkpoint-*` subdir inside it."""
+def _resolve_checkpoint_dir(subpath: str) -> str:
+    """Resolve either an HF repo ID (for Base eval) or a local/latest `checkpoint-*` dir on `/mnt/halo`."""
+    if subpath.startswith("hf:"):
+        return subpath[len("hf:") :]
+    root = Path("/mnt/halo") / subpath
     if (root / "config.json").exists():
-        return root
+        return str(root)
     ckpts = sorted(
         (p for p in root.glob("checkpoint-*") if p.is_dir() and (p / "config.json").exists()),
         key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
     )
     if ckpts:
-        return ckpts[-1]
+        return str(ckpts[-1])
     raise FileNotFoundError(f"No HuggingFace checkpoint with config.json found under {root}")
 
 
@@ -64,7 +67,7 @@ def _resolve_checkpoint_dir(root: Path) -> Path:
 @modal.web_server(port=8000, startup_timeout=15 * 60)
 def serve() -> None:
     volume.reload()
-    ckpt_dir = _resolve_checkpoint_dir(Path("/mnt/halo") / CHECKPOINT_SUBPATH)
+    ckpt_dir = _resolve_checkpoint_dir(CHECKPOINT_SUBPATH)
     print(f"[serve_vllm] Serving checkpoint {ckpt_dir} as {SERVED_MODEL_NAME}", flush=True)
     cmd = [
         "vllm",
