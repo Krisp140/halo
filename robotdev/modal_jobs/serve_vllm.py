@@ -74,6 +74,10 @@ def _find_vllm_bin() -> str:
     image=vllm_image,
     gpu="H200:1",
     volumes={"/mnt/halo": volume},
+    env={
+        "CHECKPOINT_SUBPATH": CHECKPOINT_SUBPATH,
+        "SERVED_MODEL_NAME": SERVED_MODEL_NAME,
+    },
     scaledown_window=3 * 60,
     timeout=30 * 60,
     max_containers=1,
@@ -82,15 +86,17 @@ def _find_vllm_bin() -> str:
 @modal.web_server(port=8000, startup_timeout=15 * 60)
 def serve() -> None:
     volume.reload()
-    ckpt_dir = _resolve_checkpoint_dir(CHECKPOINT_SUBPATH)
+    subpath = os.environ.get("CHECKPOINT_SUBPATH", CHECKPOINT_SUBPATH)
+    served_name = os.environ.get("SERVED_MODEL_NAME", SERVED_MODEL_NAME)
+    ckpt_dir = _resolve_checkpoint_dir(subpath)
     vllm_bin = _find_vllm_bin()
-    print(f"[serve_vllm] Serving checkpoint {ckpt_dir} as {SERVED_MODEL_NAME} via {vllm_bin}", flush=True)
+    print(f"[serve_vllm] Serving checkpoint {ckpt_dir} as {served_name} via {vllm_bin}", flush=True)
     cmd = [
         vllm_bin,
         "serve",
         str(ckpt_dir),
         "--served-model-name",
-        SERVED_MODEL_NAME,
+        served_name,
         "--host",
         "0.0.0.0",
         "--port",
