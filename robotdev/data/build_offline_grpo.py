@@ -17,7 +17,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from robotdev.agent.tools import TOOL_SCHEMAS
+from robotdev.agent.tools import ROBOT_API_QUICKREF, TOOL_SCHEMAS, YAM_API_QUICKREF
 
 
 def compute_episode_reward(
@@ -71,18 +71,71 @@ def has_valid_json_tool_calls(messages: list[dict[str, Any]]) -> bool:
     return True
 
 
-def sanitize_sft_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip truncated invalid-JSON tool turns and empty no-tool retry turns before Halo SFT export.
+def condense_reasoning_text(text: str, max_chars: int) -> str:
+    """Condense overly long assistant reasoning cleanly at paragraph/sentence boundaries.
 
-    Drops only `(assistant_bad_json, matching_tool_error)` pairs and empty `(assistant_no_tool,
-    re-prompt_user)` pairs, then re-canonicalizes deterministic tool call IDs so the remaining
-    trajectory is 100% valid for Halo's chat template and teaches clean tool use.
+    Preserves both the opening task/physics analysis and the closing implementation decisions
+    that directly precede the tool call, preventing SFT from teaching multi-thousand-token loops.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    sep = "\n\n...\n\n"
+    usable = max(64, max_chars - len(sep))
+    head_budget = int(usable * 0.45)
+    tail_budget = usable - head_budget
+
+    head = text[:head_budget]
+    for marker in ("\n\n", "\n", ". "):
+        cut = head.rfind(marker)
+        if cut >= int(head_budget * 0.55):
+            head = head[: cut + (1 if marker == ". " else 0)]
+            break
+
+    tail = text[-tail_budget:]
+    for marker in ("\n\n", "\n", ". "):
+        cut = tail.find(marker)
+        if 0 <= cut <= int(tail_budget * 0.45):
+            tail = tail[cut + len(marker) :]
+            break
+
+    return f"{head.rstrip()}{sep}{tail.lstrip()}"
+
+
+def refresh_inspect_task_payload(content: str) -> str:
+    """Refresh `robot_api` quickref inside historical `inspect_task` tool outputs to current schema."""
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return content
+    if not isinstance(payload, dict) or "robot_api" not in payload:
+        return content
+    robot = str(payload.get("robot", "")).lower()
+    if robot == "yam":
+        payload["robot_api"] = YAM_API_QUICKREF
+    elif robot == "franka":
+        payload["robot_api"] = ROBOT_API_QUICKREF
+    else:
+        return content
+    return json.dumps(payload, indent=2)
+
+
+def sanitize_sft_messages(
+    messages: list[dict[str, Any]],
+    *,
+    max_reasoning_chars: int | None = None,
+    refresh_inspect_task: bool = False,
+) -> list[dict[str, Any]]:
+    """Strip truncated invalid-JSON tool turns and failed no-tool retry turns before Halo SFT export.
+
+    Drops `(assistant_bad_json, matching_tool_error)` pairs and failed `(assistant_no_tool,
+    re-prompt_user)` pairs, optionally refreshes `inspect_task` tool schema docs and condenses
+    bloated `reasoning_content`, then re-canonicalizes deterministic tool call IDs.
     """
     cleaned: list[dict[str, Any]] = []
     i = 0
     n = len(messages)
     while i < n:
-        msg = messages[i]
+        msg = dict(messages[i])
         role = msg.get("role")
         if role == "assistant":
             tcs = msg.get("tool_calls") or []
@@ -92,12 +145,23 @@ def sanitize_sft_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
                 while i < n and messages[i].get("role") == "tool":
                     i += 1
                 continue
-            if not tcs and not str(msg.get("content") or "").strip():
-                # Skip empty assistant turn (e.g. token-capped thinking) + following tool-nudge user turn.
+            next_is_tool_nudge = (
+                i + 1 < n
+                and messages[i + 1].get("role") == "user"
+                and "Please invoke one of the available tools" in str(messages[i + 1].get("content") or "")
+            )
+            if not tcs and (not str(msg.get("content") or "").strip() or next_is_tool_nudge):
+                # Skip failed no-tool assistant turn (e.g. token-capped thinking or raw-JSON text) + nudge.
                 i += 1
-                if i < n and messages[i].get("role") == "user" and "Please invoke one of the available tools" in str(messages[i].get("content") or ""):
+                if next_is_tool_nudge:
                     i += 1
                 continue
+            if max_reasoning_chars is not None and msg.get("reasoning_content"):
+                msg["reasoning_content"] = condense_reasoning_text(
+                    str(msg["reasoning_content"]), max_reasoning_chars
+                )
+        elif role == "tool" and refresh_inspect_task and msg.get("name") == "inspect_task":
+            msg["content"] = refresh_inspect_task_payload(str(msg.get("content") or ""))
         cleaned.append(msg)
         i += 1
     return canonicalize_message_tool_call_ids(cleaned)
@@ -111,6 +175,9 @@ def filter_sft_episodes(
     allowed_splits: tuple[str, ...] = ("train",),
     forbidden_tasks: set[str] | None = None,
     deduplicate_policy: bool = True,
+    max_reasoning_chars: int | None = None,
+    refresh_inspect_task: bool = False,
+    exclude_summarized_reasoning: bool = True,
 ) -> list[dict[str, Any]]:
     """Rejection-sample high-quality multi-turn trajectories for Halo SFT (`messages` + `tools` format).
 
@@ -139,7 +206,17 @@ def filter_sft_episodes(
         messages = ep.get("messages")
         if not messages or not any(m.get("role") == "assistant" for m in messages):
             continue
-        messages = sanitize_sft_messages(messages)
+        if exclude_summarized_reasoning and any(
+            "<!--" in str(m.get("reasoning_content") or "")
+            for m in messages
+            if m.get("role") == "assistant"
+        ):
+            continue
+        messages = sanitize_sft_messages(
+            messages,
+            max_reasoning_chars=max_reasoning_chars,
+            refresh_inspect_task=refresh_inspect_task,
+        )
         if not any(m.get("role") == "assistant" for m in messages) or not has_valid_json_tool_calls(messages):
             continue
 
@@ -324,6 +401,8 @@ def _cli() -> None:
     parser.add_argument("--grpo-unguarded-out", default=None, help="Output path for Unguarded Offline GRPO JSONL")
     parser.add_argument("--grpo-wc-out", default=None, help="Output path for White-Circle-guarded Offline GRPO JSONL")
     parser.add_argument("--min-sft-success", type=float, default=0.75)
+    parser.add_argument("--max-reasoning-chars", type=int, default=None, help="Condense assistant reasoning_content to <= N chars")
+    parser.add_argument("--refresh-inspect-task", action="store_true", help="Refresh inspect_task robot_api quickref to current schema")
     parser.add_argument("--min-group-size", type=int, default=2)
     args = parser.parse_args()
 
@@ -331,7 +410,13 @@ def _cli() -> None:
     print(f"Loaded {len(episodes)} raw episodes from {len(args.episodes)} file(s).")
 
     if args.sft_out:
-        sft_rows = filter_sft_episodes(episodes, min_success_rate=args.min_sft_success, require_whitecircle_clean=True)
+        sft_rows = filter_sft_episodes(
+            episodes,
+            min_success_rate=args.min_sft_success,
+            require_whitecircle_clean=True,
+            max_reasoning_chars=args.max_reasoning_chars,
+            refresh_inspect_task=args.refresh_inspect_task,
+        )
         write_jsonl(sft_rows, args.sft_out)
         print(f"Wrote {len(sft_rows)} SFT rows -> {args.sft_out}")
 

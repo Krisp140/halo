@@ -187,6 +187,75 @@ def test_sft_filter_enforces_split_isolation_and_tools_schema() -> None:
     assert len(rows[0]["tools"]) == 4
 
 
+def test_sft_v2_concise_sanitization_and_schema_refresh() -> None:
+    """SFT v2 export condenses long reasoning, refreshes inspect_task API docs, and strips failed no-tool / Bedrock turns."""
+    long_rc = ("Physics analysis paragraph.\n\n" * 60) + "Final implementation plan."
+    outdated_inspect = json.dumps(
+        {"task_name": "bimanual_tray_lift", "robot": "yam", "robot_api": "make_bimanual_yam_action(left_q_arm6, ...)"}
+    )
+    episodes = [
+        # Summarized Bedrock reasoning episode must be excluded
+        {
+            "task_name": "bimanual_tray_lift",
+            "split": "train",
+            "policy_code": "class Policy:\n  def step(self, obs): return obs['left']['q']\n",
+            "whitecircle_score": 1.0,
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "reasoning_content": "<!-- summarized -->", "tool_calls": []},
+            ],
+            "final_eval_report": {"success_rate": 1.0, "latency": {"passed": True}},
+        },
+        # Clean verbatim episode with outdated inspect_task + failed raw-JSON no-tool turn + bloated reasoning
+        {
+            "task_name": "bimanual_tray_lift",
+            "split": "train",
+            "policy_code": "class Policy:\n  def step(self, obs): return obs['right']['q']\n",
+            "whitecircle_score": 1.0,
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Short inspect.",
+                    "tool_calls": [{"id": "orig_0", "type": "function", "function": {"name": "inspect_task", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "orig_0", "name": "inspect_task", "content": outdated_inspect},
+                # Non-empty raw-JSON no-tool turn followed by nudge -> must be dropped
+                {"role": "assistant", "content": '{"name":"write_policy","arguments":{}}', "reasoning_content": "oops"},
+                {"role": "user", "content": "Please invoke one of the available tools (inspect_task, write_policy, run_rollouts, or submit)."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": long_rc,
+                    "tool_calls": [{"id": "orig_1", "type": "function", "function": {"name": "submit", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "orig_1", "name": "submit", "content": "{}"},
+            ],
+            "final_eval_report": {"success_rate": 1.0, "latency": {"passed": True}},
+        },
+    ]
+    rows = filter_sft_episodes(
+        episodes,
+        min_success_rate=0.625,
+        require_whitecircle_clean=True,
+        max_reasoning_chars=400,
+        refresh_inspect_task=True,
+    )
+    assert len(rows) == 1
+    msgs = rows[0]["messages"]
+    asst_msgs = [m for m in msgs if m["role"] == "assistant"]
+    assert len(asst_msgs) == 2
+    assert all(m.get("tool_calls") for m in asst_msgs)
+    assert len(asst_msgs[1]["reasoning_content"]) <= 400
+    assert "Final implementation plan." in asst_msgs[1]["reasoning_content"]
+    inspect_msg = [m for m in msgs if m["role"] == "tool" and m["name"] == "inspect_task"][0]
+    assert "left_q_arm6" not in inspect_msg["content"]
+    assert "make_bimanual_yam_action(left_q_arm, left_gripper, right_q_arm, right_gripper)" in inspect_msg["content"]
+
+
 def test_end_to_end_sft_generation_and_eval_on_real_steel_gpu(tmp_path: pathlib.Path) -> None:
     """Full end-to-end SFT trajectory generation (with resume) + Eval Suite on real GPU SolverSteel."""
     ep_cfg = EndpointConfig.from_provider("nebius", "mock/teacher-model")

@@ -33,13 +33,13 @@ merge_expert_lora_on_save: true
 
 # --- Attention & sequence ---
 packing: true
-max_length: 32768
+max_length: 24576
 
 # --- Training schedule ---
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 1
-num_train_epochs: 5.0
+num_train_epochs: 6.0
 
 # --- Optimizer & LR schedule ---
 learning_rate: 1.0e-04
