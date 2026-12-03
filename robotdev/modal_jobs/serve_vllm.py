@@ -28,7 +28,7 @@ SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "nemotron-3.5-lightning-
 vllm_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0", add_python="3.12")
     .entrypoint([])
-    .run_commands("/usr/local/bin/python3 -m pip install --no-cache-dir 'typing_extensions>=4.14' 'aiohttp>=3.12'")
+    .run_commands("/usr/local/bin/python3 -m pip install --no-cache-dir modal 'typing_extensions>=4.14' 'aiohttp>=3.12'")
     .env(
         {
             "HF_HOME": "/mnt/halo/hf",
