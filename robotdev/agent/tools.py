@@ -28,7 +28,11 @@ robotdev.sim.robot_api helpers (all pure NumPy, <0.2 ms/step):
   - franka_ik(q_init, target_pos, target_quat=None, iters=8) -> q_arm (7,)
   - make_joint_action(q_arm, gripper_open=1.0) -> np.ndarray (9,)  # gripper_open in [0.0=closed, 1.0=open]
 
-Geometry note:
+Geometry & obs schema notes:
+  - Top-level obs keys: obs['t'] (float seconds), obs['dt'] (float), obs['q'] (9,), obs['qd'] (9,),
+    obs['ee_pos'] (3,), obs['ee_quat'] (4,), obs['gripper_width'] (float), obs['contact_force_norm'] (float),
+    obs['objects'][name] -> {'pos': (3,), 'quat': (4,), 'lin_vel': (3,), 'ang_vel': (3,), 'half_extents': (3,), 'is_static': bool},
+    obs['goal'] (dict).
   - fr3_hand_tcp (obs['ee_pos']) is ~1.0 cm above the rubber fingertip bottoms when pointing downward.
     Keep target TCP z >= 0.025 m above the table (z=0) to avoid slamming fingers into the ground plane.
 
@@ -52,9 +56,13 @@ robotdev.sim.yam_api helpers (all pure NumPy, <0.25 ms/step for both arms):
   - yam_jacobian(q, base_pos=YAM_LEFT_BASE_POS) -> (6, 6)
   - yam_ik_step(q, target_pos, target_quat=None, base_pos=YAM_LEFT_BASE_POS, pos_gain=1.5, rot_gain=1.0,
                 damping=0.05, max_step_rad=0.18, nullspace_q=YAM_HOME_Q) -> q_arm (6,)
-  - make_bimanual_yam_action(left_q_arm6, left_gripper, right_q_arm6, right_gripper) -> np.ndarray (16,)
+  - make_bimanual_yam_action(left_q_arm, left_gripper, right_q_arm, right_gripper) -> np.ndarray (16,)
 
-Geometry note:
+Geometry & obs schema notes:
+  - Top-level obs keys: obs['t'] (float seconds), obs['dt'] (float),
+    obs['left'] / obs['right'] -> {'q': (8,), 'qd': (8,), 'ee_pos': (3,), 'ee_quat': (4,), 'ee_vel': (3,), 'gripper_width': float, 'base_pos': (3,)},
+    obs['objects'][name] -> {'pos': (3,), 'quat': (4,), 'lin_vel': (3,), 'ang_vel': (3,), 'half_extents': (3,), 'is_static': bool},
+    obs['goal'] (dict).
   - YAM rubber finger pads extend ~4.0 cm below TCP (obs['left']['ee_pos'] / obs['right']['ee_pos']) along approach axis.
     When pointing downward, keep target TCP z >= surface_z + 0.044 m so fingertips clear the tabletop/platform cleanly.
 
