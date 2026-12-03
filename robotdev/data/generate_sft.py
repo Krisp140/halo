@@ -58,7 +58,7 @@ def generate_sft_trajectories(
     episodes_per_task: int = 4,
     dev_worlds: int = 4,
     verify_worlds: int = 8,
-    max_turns: int = 6,
+    max_turns: int = 10,
     seed_offset: int = 0,
     min_sft_success: float = 0.75,
     use_whitecircle_api: bool = False,
@@ -203,7 +203,7 @@ def _cli() -> None:
     parser.add_argument("--episodes-per-task", type=int, default=4)
     parser.add_argument("--dev-worlds", type=int, default=4)
     parser.add_argument("--verify-worlds", type=int, default=8)
-    parser.add_argument("--max-turns", type=int, default=6)
+    parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--seed-offset", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--max-tokens", type=int, default=8192)

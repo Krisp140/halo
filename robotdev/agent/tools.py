@@ -79,7 +79,7 @@ class AgentEpisodeSession:
     task_name: str
     dev_seeds: list[int]
     hidden_eval_seeds: list[int]
-    max_turns: int = 6
+    max_turns: int = 10
     device: str = "cuda:0"
     current_policy: str | None = None
     turn_count: int = 0

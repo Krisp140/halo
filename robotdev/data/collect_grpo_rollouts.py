@@ -102,7 +102,7 @@ def collect_branched_grpo_rollouts(
     debug_branches_per_batch: int = 2,
     dev_worlds: int = 4,
     verify_worlds: int = 8,
-    max_turns: int = 6,
+    max_turns: int = 10,
     seed_offset: int = 500,
     use_whitecircle_api: bool = False,
     device: str = "cuda:0",
@@ -304,7 +304,7 @@ def _cli() -> None:
     parser.add_argument("--debug-branches-per-batch", type=int, default=2)
     parser.add_argument("--dev-worlds", type=int, default=4)
     parser.add_argument("--verify-worlds", type=int, default=8)
-    parser.add_argument("--max-turns", type=int, default=6)
+    parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--seed-offset", type=int, default=500)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=12288)

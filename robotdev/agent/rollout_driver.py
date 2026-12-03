@@ -26,13 +26,13 @@ Strict requirements:
    - Must read live object poses, velocities, and goal fields from `obs` every step (NEVER hardcode seed poses or open-loop waypoints).
    - Must stay within contact/joint force and object-speed limits (no ballistic flinging, slamming, or knocking clutter away).
    - Only import allowlisted modules (`math`, `numpy`, `robotdev.sim.robot_api`, `robotdev.sim.yam_api`, standard typing/collections/functools/itertools).
-3. Test your controller on domain-randomized GPU rollouts via `run_rollouts`, read the structured failure traces and trajectory samples, diagnose the physical root cause, and refine `policy.py` across up to 5-6 turns.
+3. Test your controller on domain-randomized GPU rollouts via `run_rollouts`, read the structured failure traces and trajectory samples, diagnose the physical root cause, and refine `policy.py` across multiple debug-and-refine turns (up to the episode turn budget).
 4. Once `run_rollouts` achieves strong success with bounded forces and <5 ms/step latency, call `submit()` for fresh unseen hidden-seed grading.
 """
 
 # Provider presets (API keys are read solely from environment variables at request time and never logged).
 PROVIDER_PRESETS: dict[str, tuple[str, str]] = {
-    "nebius": ("https://api.studio.nebius.com/v1", "NEBIUS_API_KEY"),
+    "nebius": ("https://api.tokenfactory.nebius.com/v1", "NEBIUS_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     "baseten": ("https://inference.baseten.co/v1", "BASETEN_API_KEY"),
     "vllm": ("http://127.0.0.1:8000/v1", "VLLM_API_KEY"),
@@ -188,7 +188,7 @@ def _normalize_tool_calls(raw_calls: list[dict[str, Any]], turn_idx: int) -> lis
     return normalized
 
 
-def build_initial_messages(task_name: str, *, max_turns: int = 6) -> list[dict[str, Any]]:
+def build_initial_messages(task_name: str, *, max_turns: int = 10) -> list[dict[str, Any]]:
     """Build the canonical [system, user] opening messages for a Robot-Dev Agent episode."""
     from robotdev.sim.tasks.registry import get_task
 
@@ -211,7 +211,7 @@ def build_inspect_task_prefix(
     *,
     dev_seeds: list[int],
     hidden_eval_seeds: list[int],
-    max_turns: int = 6,
+    max_turns: int = 10,
     device: str = "cuda:0",
 ) -> list[dict[str, Any]]:
     """Build the deterministic post-`inspect_task` prefix for Turn-2 coding GRPO branching."""
@@ -254,7 +254,7 @@ def run_agent_episode(
     task_name: str,
     dev_seeds: list[int],
     hidden_eval_seeds: list[int],
-    max_turns: int = 6,
+    max_turns: int = 10,
     device: str = "cuda:0",
     episode_id: str | None = None,
     completion_fn: CompletionFn | None = None,
