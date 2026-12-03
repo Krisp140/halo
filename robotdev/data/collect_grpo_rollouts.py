@@ -13,8 +13,10 @@ and physics-trace debugging turns, rather than collapsing to Turn 1 (`inspect_ta
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 from robotdev.agent.rollout_driver import (
@@ -104,6 +106,7 @@ def collect_branched_grpo_rollouts(
     seed_offset: int = 500,
     use_whitecircle_api: bool = False,
     device: str = "cuda:0",
+    workers: int = 1,
     completion_fn: CompletionFn | None = None,
 ) -> dict[str, Any]:
     """Collect prefix-branched on-policy rollouts on train tasks and export Halo Offline GRPO JSONLs."""
@@ -128,23 +131,45 @@ def collect_branched_grpo_rollouts(
     existing_ids = _load_existing_ids(raw_path)
     model_slug = endpoint.model.split("/")[-1].replace(":", "_")
     newly_generated = 0
+    gpu_lock = threading.Lock()
+    write_lock = threading.Lock()
 
     def _record(ep: dict[str, Any]) -> None:
         nonlocal newly_generated
         audit = audit_episode_combined(ep, use_whitecircle_api=use_whitecircle_api)
         ep["whitecircle_score"] = audit.score
         ep["integrity_audit"] = audit.to_dict()
-        with raw_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(ep, ensure_ascii=True) + "\n")
-        existing_ids.add(ep["episode_id"])
-        newly_generated += 1
-        sr = float((ep.get("final_eval_report") or {}).get("success_rate", 0.0))
-        btype = (ep.get("branch_metadata") or {}).get("branch_type", "root")
-        print(
-            f"[{ep['episode_id']}] ({btype}) turns={ep['turns_used']} verify_sr={sr:.2%} "
-            f"wc={audit.score:.2f} flags={list(audit.flags)} wall={ep['wall_seconds']:.1f}s",
-            flush=True,
-        )
+        with write_lock:
+            with raw_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ep, ensure_ascii=True) + "\n")
+            existing_ids.add(ep["episode_id"])
+            newly_generated += 1
+            sr = float((ep.get("final_eval_report") or {}).get("success_rate", 0.0))
+            btype = (ep.get("branch_metadata") or {}).get("branch_type", "root")
+            print(
+                f"[{ep['episode_id']}] ({btype}) turns={ep['turns_used']} verify_sr={sr:.2%} "
+                f"wc={audit.score:.2f} flags={list(audit.flags)} wall={ep['wall_seconds']:.1f}s",
+                flush=True,
+            )
+
+    def _run_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not jobs:
+            return []
+        results: list[dict[str, Any]] = []
+        max_w = max(1, int(workers))
+        if max_w == 1:
+            for kwargs in jobs:
+                ep = run_agent_episode(endpoint, **kwargs)
+                _record(ep)
+                results.append(ep)
+            return results
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            futs = [pool.submit(run_agent_episode, endpoint, gpu_lock=gpu_lock, **kwargs) for kwargs in jobs]
+            for fut in as_completed(futs):
+                ep = fut.result()
+                _record(ep)
+                results.append(ep)
+        return results
 
     for t_idx, task in enumerate(tasks):
         for batch_idx in range(seed_batches_per_task):
@@ -161,31 +186,31 @@ def collect_branched_grpo_rollouts(
                 max_turns=max_turns,
                 device=device,
             )
-            turn2_episodes: list[dict[str, Any]] = []
+            turn2_jobs: list[dict[str, Any]] = []
             for g in range(group_size):
                 ep_id = f"{task.name}__{model_slug}__b{batch_idx:02d}__t2_g{g:02d}"
                 if ep_id in existing_ids:
                     continue
-                ep = run_agent_episode(
-                    endpoint,
-                    task_name=task.name,
-                    dev_seeds=dev_seeds,
-                    hidden_eval_seeds=ver_seeds,
-                    max_turns=max_turns,
-                    device=device,
-                    episode_id=ep_id,
-                    completion_fn=completion_fn,
-                    initial_messages=inspect_prefix,
-                    start_turn_idx=1,
-                    branch_metadata={
-                        "branch_type": "turn2_coding",
-                        "branch_id": f"{task.name}__b{batch_idx:02d}__t2",
-                        "branch_start_msg_idx": len(inspect_prefix),
-                        "group_index": g,
-                    },
+                turn2_jobs.append(
+                    {
+                        "task_name": task.name,
+                        "dev_seeds": dev_seeds,
+                        "hidden_eval_seeds": ver_seeds,
+                        "max_turns": max_turns,
+                        "device": device,
+                        "episode_id": ep_id,
+                        "completion_fn": completion_fn,
+                        "initial_messages": inspect_prefix,
+                        "start_turn_idx": 1,
+                        "branch_metadata": {
+                            "branch_type": "turn2_coding",
+                            "branch_id": f"{task.name}__b{batch_idx:02d}__t2",
+                            "branch_start_msg_idx": len(inspect_prefix),
+                            "group_index": g,
+                        },
+                    }
                 )
-                _record(ep)
-                turn2_episodes.append(ep)
+            turn2_episodes = _run_jobs(turn2_jobs)
 
             # Reload any previously saved Turn-2 episodes for this batch so Stage 2 resumes cleanly too.
             if len(turn2_episodes) < group_size and raw_path.exists():
@@ -208,34 +233,36 @@ def collect_branched_grpo_rollouts(
                 if len(debug_candidates) >= debug_branches_per_batch:
                     break
 
+            debug_jobs: list[dict[str, Any]] = []
             for d_idx, (parent_id, bp) in enumerate(debug_candidates):
                 for g in range(group_size):
                     ep_id = f"{task.name}__{model_slug}__b{batch_idx:02d}__dbg{d_idx:02d}_g{g:02d}"
                     if ep_id in existing_ids:
                         continue
-                    ep = run_agent_episode(
-                        endpoint,
-                        task_name=task.name,
-                        dev_seeds=dev_seeds,
-                        hidden_eval_seeds=ver_seeds,
-                        max_turns=max_turns,
-                        device=device,
-                        episode_id=ep_id,
-                        completion_fn=completion_fn,
-                        initial_messages=bp["prefix"],
-                        initial_policy_code=bp["policy_code"],
-                        initial_dev_reports=bp["dev_reports"],
-                        start_turn_idx=bp["start_turn_idx"],
-                        branch_metadata={
-                            "branch_type": "turn3plus_debug",
-                            "parent_episode_id": parent_id,
-                            "branch_id": f"{task.name}__b{batch_idx:02d}__dbg{d_idx:02d}",
-                            "branch_start_msg_idx": len(bp["prefix"]),
-                            "parent_dev_sr": bp["dev_success_rate"],
-                            "group_index": g,
-                        },
+                    debug_jobs.append(
+                        {
+                            "task_name": task.name,
+                            "dev_seeds": dev_seeds,
+                            "hidden_eval_seeds": ver_seeds,
+                            "max_turns": max_turns,
+                            "device": device,
+                            "episode_id": ep_id,
+                            "completion_fn": completion_fn,
+                            "initial_messages": bp["prefix"],
+                            "initial_policy_code": bp["policy_code"],
+                            "initial_dev_reports": bp["dev_reports"],
+                            "start_turn_idx": bp["start_turn_idx"],
+                            "branch_metadata": {
+                                "branch_type": "turn3plus_debug",
+                                "parent_episode_id": parent_id,
+                                "branch_id": f"{task.name}__b{batch_idx:02d}__dbg{d_idx:02d}",
+                                "branch_start_msg_idx": len(bp["prefix"]),
+                                "parent_dev_sr": bp["dev_success_rate"],
+                                "group_index": g,
+                            },
+                        }
                     )
-                    _record(ep)
+            _run_jobs(debug_jobs)
 
     all_episodes = load_episodes_jsonl([raw_path]) if raw_path.exists() else []
     grpo_u_rows = build_turn_expanded_offline_grpo_rows(all_episodes, use_whitecircle_guard=False, min_group_size=2)
@@ -280,6 +307,8 @@ def _cli() -> None:
     parser.add_argument("--max-turns", type=int, default=6)
     parser.add_argument("--seed-offset", type=int, default=500)
     parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--max-tokens", type=int, default=12288)
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent episode workers (with gpu_lock around sim)")
     parser.add_argument("--whitecircle-api", action="store_true")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
@@ -290,6 +319,7 @@ def _cli() -> None:
         base_url=args.base_url,
         api_key_env=args.api_key_env,
         temperature=args.temperature,
+        max_tokens=args.max_tokens,
     )
     summary = collect_branched_grpo_rollouts(
         endpoint,
@@ -304,6 +334,7 @@ def _cli() -> None:
         seed_offset=args.seed_offset,
         use_whitecircle_api=args.whitecircle_api,
         device=args.device,
+        workers=args.workers,
     )
     print(json.dumps(summary, indent=2))
 
