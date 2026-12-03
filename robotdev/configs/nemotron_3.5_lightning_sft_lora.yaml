@@ -16,17 +16,15 @@ test_size: 0.05
 expert_parallel_size: 8
 fp32_grad_reduce: true
 
-# --- LoRA (attention + Mamba in_proj/out_proj + native EP grouped expert-LoRA) ---
+# --- LoRA (attention + native EP grouped expert-LoRA; 23 Mamba-2 layers kept frozen) ---
 use_peft: true
-lora_r: 32
-lora_alpha: 64
+lora_r: 16
+lora_alpha: 32
 lora_target_modules:
   - q_proj
   - k_proj
   - v_proj
   - o_proj
-  - in_proj
-  - out_proj
   - up_proj
   - down_proj
 merge_expert_lora_on_save: true
@@ -39,19 +37,21 @@ max_length: 24576
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 1
-num_train_epochs: 6.0
+num_train_epochs: 4.0
 
 # --- Optimizer & LR schedule ---
-learning_rate: 1.0e-04
+learning_rate: 5.0e-05
+weight_decay: 0.01
 lr_scheduler_type: cosine
-warmup_steps: 3
+warmup_steps: 2
 
 # --- Checkpointing & evaluation ---
-save_strategy: epoch
+save_strategy: steps
+save_steps: 8
 eval_strategy: epoch
 save_total_limit: 1
 save_only_model: true
-output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v3
 
 # --- Logging ---
 logging_steps: 1
