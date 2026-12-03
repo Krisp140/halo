@@ -54,9 +54,9 @@ def _resolve_checkpoint_dir(root: Path) -> Path:
 
 @app.function(
     image=vllm_image,
-    gpu="H200:2",
+    gpu="H200:1",
     volumes={"/mnt/halo": volume},
-    scaledown_window=15 * 60,
+    scaledown_window=3 * 60,
     timeout=30 * 60,
     max_containers=1,
 )
@@ -77,7 +77,7 @@ def serve() -> None:
         "--port",
         "8000",
         "--tensor-parallel-size",
-        "2",
+        "1",
         "--trust-remote-code",
         "--mamba-ssm-cache-dtype",
         "float32",
