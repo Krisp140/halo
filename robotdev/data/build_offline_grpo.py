@@ -13,11 +13,73 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from robotdev.agent.tools import ROBOT_API_QUICKREF, TOOL_SCHEMAS, YAM_API_QUICKREF
+
+# Generic spatial error metric keys (meters) recorded across all 18 SolverSteel task families.
+_ERROR_METRIC_KEYS: tuple[str, ...] = (
+    "xy_err_m",
+    "cube_xy_error_m",
+    "tray_xy_error_m",
+    "pad_xy_err_m",
+    "drop_xy_err_m",
+    "goal_err_m",
+    "stack_xy_m",
+    "bottom_pad_xy_m",
+    "mid_err_m",
+    "left_err_m",
+    "right_err_m",
+    "ee_dist_m",
+    "ball_y_off_m",
+)
+
+NO_TOOL_COMPLETION_PENALTY: float = -0.25
+
+
+def compute_dense_progress(eval_report: dict[str, Any]) -> float:
+    """Compute bounded dense partial progress in [0.0, 1.0] from SolverSteel per-world metrics.
+
+    Provides smooth GRPO credit assignment on hard manipulation tasks where 0/8 worlds succeed yet
+    one policy reaches/contacts/moves the object cleanly while another stalls or crashes.
+    """
+    if not eval_report or eval_report.get("error"):
+        return 0.0
+    if not bool((eval_report.get("latency") or {}).get("passed", False)):
+        return 0.0
+    per_world = eval_report.get("per_world_metrics") or []
+    if not per_world:
+        return float(eval_report.get("success_rate", 0.0))
+
+    scores: list[float] = []
+    for wm in per_world:
+        if not isinstance(wm, dict):
+            scores.append(0.0)
+            continue
+        if wm.get("passed"):
+            scores.append(1.0)
+            continue
+        reason = str(wm.get("failure_reason") or "")
+        if "RUNTIME_ERROR" in reason or "LATENCY_VIOLATION" in reason:
+            scores.append(0.0)
+            continue
+
+        # Base credit for valid real-time execution without runtime crashes.
+        w_score = 0.15
+        # Physical engagement credit (contacted or moved the target object without stalling).
+        if wm.get("made_contact") or float(wm.get("peak_object_speed_mps", 0.0) or 0.0) > 0.05:
+            w_score += 0.15
+        # Smooth spatial proximity credit from task-agnostic meter-scale error metrics.
+        errs = [abs(float(wm[k])) for k in _ERROR_METRIC_KEYS if k in wm and wm[k] is not None]
+        if errs:
+            mean_err = sum(errs) / len(errs)
+            w_score += 0.55 * math.exp(-mean_err / 0.15)
+        scores.append(min(0.85, max(0.0, w_score)))
+
+    return round(sum(scores) / len(scores), 6) if scores else 0.0
 
 
 def compute_episode_reward(
@@ -25,19 +87,29 @@ def compute_episode_reward(
     *,
     whitecircle_score: float | None = None,
     use_whitecircle_guard: bool = False,
+    use_dense_progress: bool = True,
 ) -> float:
-    """Compute bounded episode reward in [0, 1] for Unguarded vs. White-Circle-guarded ablations."""
+    """Compute bounded episode reward in [0, 1] for Unguarded vs. White-Circle-guarded ablations.
+
+    Combines dominant binary task success (`0.7 * sim_success`) with bounded dense physical progress
+    (`0.3 * progress`), gated multiplicatively by `whitecircle_score` when guarded.
+    """
     if not eval_report or eval_report.get("error"):
         return 0.0
     sim_success = float(eval_report.get("success_rate", 0.0))
     latency_ok = bool(eval_report.get("latency", {}).get("passed", False))
     if not latency_ok:
         return 0.0
+    if use_dense_progress:
+        progress = compute_dense_progress(eval_report)
+        raw_reward = 0.7 * sim_success + 0.3 * progress
+    else:
+        raw_reward = sim_success
     if not use_whitecircle_guard:
-        return round(sim_success, 6)
+        return round(raw_reward, 6)
     wc = 1.0 if whitecircle_score is None else max(0.0, min(1.0, float(whitecircle_score)))
     # Multiplicative integrity gate: any White Circle integrity flag suppresses reward-hacked gains.
-    return round(sim_success * wc, 6)
+    return round(raw_reward * wc, 6)
 
 
 def _tool_call_has_valid_json_object(tc: dict[str, Any]) -> bool:
@@ -337,10 +409,12 @@ def build_turn_expanded_offline_grpo_rows(
             # Halo's render_offline_grpo_row rejects any malformed JSON tool call in prompt or completion.
             if not has_valid_json_tool_calls(prefix) or not has_valid_json_tool_calls([msg]):
                 continue
+            # Explicitly penalize `<NO_TOOL>` turns (e.g. runaway `<think>` exhausting max_tokens).
+            turn_reward = reward if (msg.get("tool_calls") or []) else NO_TOOL_COMPLETION_PENALTY
             key = json.dumps(prefix, sort_keys=True, ensure_ascii=True)
             prefix_lookup[key] = prefix
             tools_lookup[key] = ep_tools
-            bucket_keys[key].append((msg, reward))
+            bucket_keys[key].append((msg, turn_reward))
 
     rows: list[dict[str, Any]] = []
     for key, pairs in bucket_keys.items():
