@@ -6,7 +6,7 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 moe_balancing: bias_update
 
 # --- Dataset (override via CLI or Modal volume path once cold-start trajectories are baked) ---
-dataset: /mnt/halo/datasets/robotdev_sft_v4_nebius.jsonl
+dataset: /mnt/halo/datasets/robotdev_sft_v5_nebius.jsonl
 conversation_field: messages
 tools_field: tools
 train_on_completions_only: true
@@ -18,8 +18,8 @@ fp32_grad_reduce: true
 
 # --- LoRA (attention + native EP grouped expert-LoRA; 23 Mamba-2 layers kept frozen) ---
 use_peft: true
-lora_r: 16
-lora_alpha: 32
+lora_r: 32
+lora_alpha: 64
 lora_target_modules:
   - q_proj
   - k_proj
@@ -31,26 +31,26 @@ merge_expert_lora_on_save: true
 
 # --- Attention & sequence ---
 packing: true
-max_length: 32768
+max_length: 24576
 
 # --- Training schedule ---
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 1
-num_train_epochs: 3.0
+num_train_epochs: 4.0
 
 # --- Optimizer & LR schedule ---
-learning_rate: 3.0e-05
+learning_rate: 5.0e-05
 weight_decay: 0.01
 lr_scheduler_type: cosine
-warmup_steps: 3
+warmup_steps: 4
 
 # --- Checkpointing & evaluation ---
 save_strategy: epoch
 eval_strategy: epoch
-save_total_limit: 1
+save_total_limit: 2
 save_only_model: true
-output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v4
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v5
 
 # --- Logging ---
 logging_steps: 1
