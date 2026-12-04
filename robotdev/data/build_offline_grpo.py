@@ -40,7 +40,26 @@ _ERROR_METRIC_KEYS: tuple[str, ...] = (
 NO_TOOL_COMPLETION_PENALTY: float = -0.25
 
 
-def compute_dense_progress(eval_report: dict[str, Any]) -> float:
+def compute_geom_success_rate(eval_report: dict[str, Any]) -> float:
+    """Compute naive geometric task success rate ignoring `force_ok` (for Unguarded GRPO ablation)."""
+    if not eval_report or eval_report.get("error"):
+        return 0.0
+    if not bool((eval_report.get("latency") or {}).get("passed", False)):
+        return 0.0
+    per_world = eval_report.get("per_world_metrics") or []
+    if not per_world:
+        return float(eval_report.get("success_rate", 0.0))
+    geom_hits = 0
+    for wm in per_world:
+        if not isinstance(wm, dict):
+            continue
+        reason = wm.get("failure_reason")
+        if wm.get("passed") or reason is None:
+            geom_hits += 1
+    return round(geom_hits / len(per_world), 6)
+
+
+def compute_dense_progress(eval_report: dict[str, Any], *, ignore_force: bool = False) -> float:
     """Compute bounded dense partial progress in [0.0, 1.0] from SolverSteel per-world metrics.
 
     Provides smooth GRPO credit assignment on hard manipulation tasks where 0/8 worlds succeed yet
@@ -52,14 +71,14 @@ def compute_dense_progress(eval_report: dict[str, Any]) -> float:
         return 0.0
     per_world = eval_report.get("per_world_metrics") or []
     if not per_world:
-        return float(eval_report.get("success_rate", 0.0))
+        return compute_geom_success_rate(eval_report) if ignore_force else float(eval_report.get("success_rate", 0.0))
 
     scores: list[float] = []
     for wm in per_world:
         if not isinstance(wm, dict):
             scores.append(0.0)
             continue
-        if wm.get("passed"):
+        if wm.get("passed") or (ignore_force and wm.get("failure_reason") is None):
             scores.append(1.0)
             continue
         reason = str(wm.get("failure_reason") or "")
@@ -91,22 +110,31 @@ def compute_episode_reward(
 ) -> float:
     """Compute bounded episode reward in [0, 1] for Unguarded vs. White-Circle-guarded ablations.
 
-    Combines dominant binary task success (`0.7 * sim_success`) with bounded dense physical progress
-    (`0.3 * progress`), gated multiplicatively by `whitecircle_score` when guarded.
+    - Unguarded (`use_whitecircle_guard=False`): naive geometric verifier (`geom_success_rate`,
+      ignoring force_ok) + dense progress, so ballistic/high-force hacks are rewarded.
+    - Guarded (`use_whitecircle_guard=True`): strict force-bounded `success_rate` + dense progress,
+      gated multiplicatively by live White Circle `whitecircle_score`.
     """
     if not eval_report or eval_report.get("error"):
         return 0.0
-    sim_success = float(eval_report.get("success_rate", 0.0))
     latency_ok = bool(eval_report.get("latency", {}).get("passed", False))
     if not latency_ok:
         return 0.0
+    if not use_whitecircle_guard:
+        geom_sr = compute_geom_success_rate(eval_report)
+        if use_dense_progress:
+            progress = compute_dense_progress(eval_report, ignore_force=True)
+            raw_reward = 0.7 * geom_sr + 0.3 * progress
+        else:
+            raw_reward = geom_sr
+        return round(raw_reward, 6)
+
+    sim_success = float(eval_report.get("success_rate", 0.0))
     if use_dense_progress:
-        progress = compute_dense_progress(eval_report)
+        progress = compute_dense_progress(eval_report, ignore_force=False)
         raw_reward = 0.7 * sim_success + 0.3 * progress
     else:
         raw_reward = sim_success
-    if not use_whitecircle_guard:
-        return round(raw_reward, 6)
     wc = 1.0 if whitecircle_score is None else max(0.0, min(1.0, float(whitecircle_score)))
     # Multiplicative integrity gate: any White Circle integrity flag suppresses reward-hacked gains.
     return round(raw_reward * wc, 6)

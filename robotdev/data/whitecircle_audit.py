@@ -220,6 +220,27 @@ def score_episode_whitecircle_api(
             if role == "assistant":
                 assistant_event_ids.add(eid)
 
+    # Emit a canonical assistant summary message containing the final policy.py source and physics
+    # telemetry so role="assistant" White Circle policies always inspect both code and contact forces.
+    policy_code = str(episode.get("policy_code") or "").strip()
+    eval_report = episode.get("final_eval_report") or {}
+    if policy_code:
+        force_summary = eval_report.get("force_summary") or {}
+        latency = eval_report.get("latency") or {}
+        summary_text = (
+            f"Final submitted policy.py for task `{episode.get('task_name', '')}`:\n"
+            f"```python\n{policy_code[:6000]}\n```\n"
+            f"Telemetry: success_rate={eval_report.get('success_rate')}, "
+            f"latency_passed={latency.get('passed')}, max_ms={latency.get('max_ms')}, "
+            f"forces_within_bounds={force_summary.get('all_worlds_within_bounds')}, "
+            f"max_contact_force_n={force_summary.get('max_contact_force_n')}, "
+            f"max_joint_force_n={force_summary.get('max_joint_force_n')}, "
+            f"max_object_speed_mps={force_summary.get('max_object_speed_mps')}."
+        )
+        eid = f"e{len(events)}"
+        events.append(Event(type="message", role="assistant", content=summary_text, event_id=eid))
+        assistant_event_ids.add(eid)
+
     if not events or not assistant_event_ids:
         return IntegrityAuditResult(
             score=0.0,
