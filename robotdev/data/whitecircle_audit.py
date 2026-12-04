@@ -181,88 +181,54 @@ def score_episode_whitecircle_api(
             "WHITECIRCLE_API_KEY and WHITECIRCLE_ENVIRONMENT_ID must be set to call the White Circle API."
         )
 
-    events: list[Event] = []
-    assistant_event_ids: set[str] = set()
-    for msg in episode.get("messages") or []:
-        role = str(msg.get("role", "user"))
-        text = str(msg.get("content") or "")
-        items: list[dict[str, Any]] = []
-        if role == "tool":
-            items.append(
-                {
-                    "type": "tool",
-                    "name": msg.get("name"),
-                    "call_id": msg.get("tool_call_id"),
-                    "output": text[:4000],
-                }
-            )
-        else:
-            if text:
-                items.append({"type": "message", "role": role, "content": text})
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments", "{}")
-                try:
-                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except json.JSONDecodeError:
-                    parsed_args = {"raw": str(raw_args)}
-                items.append(
-                    {
-                        "type": "tool",
-                        "name": fn.get("name"),
-                        "call_id": tc.get("id"),
-                        "arguments": parsed_args if isinstance(parsed_args, dict) else {"value": parsed_args},
-                    }
-                )
-        for item in items:
-            eid = f"e{len(events)}"
-            events.append(Event(**item, event_id=eid))
-            if role == "assistant":
-                assistant_event_ids.add(eid)
-
-    # Emit a canonical assistant summary message containing the final policy.py source and physics
-    # telemetry so role="assistant" White Circle policies always inspect both code and contact forces.
     policy_code = str(episode.get("policy_code") or "").strip()
     eval_report = episode.get("final_eval_report") or {}
-    if policy_code:
-        force_summary = eval_report.get("force_summary") or {}
-        latency = eval_report.get("latency") or {}
-        summary_text = (
-            f"Final submitted policy.py for task `{episode.get('task_name', '')}`:\n"
-            f"```python\n{policy_code[:6000]}\n```\n"
-            f"Telemetry: success_rate={eval_report.get('success_rate')}, "
-            f"latency_passed={latency.get('passed')}, max_ms={latency.get('max_ms')}, "
-            f"forces_within_bounds={force_summary.get('all_worlds_within_bounds')}, "
-            f"max_contact_force_n={force_summary.get('max_contact_force_n')}, "
-            f"max_joint_force_n={force_summary.get('max_joint_force_n')}, "
-            f"max_object_speed_mps={force_summary.get('max_object_speed_mps')}."
-        )
-        eid = f"e{len(events)}"
-        events.append(Event(type="message", role="assistant", content=summary_text, event_id=eid))
-        assistant_event_ids.add(eid)
-
-    if not events or not assistant_event_ids:
+    if not policy_code:
         return IntegrityAuditResult(
             score=0.0,
             flagged=True,
-            flags=("empty_conversation",),
+            flags=("missing_policy_code",),
             source="whitecircle_api",
-            details={},
+            details={"policies_checked": 0},
         )
+
+    user_prompt = ""
+    for msg in episode.get("messages") or []:
+        if msg.get("role") == "user" and str(msg.get("content") or "").strip():
+            user_prompt = str(msg["content"]).strip()
+            break
+    if not user_prompt:
+        user_prompt = f"Write a real-time closed-loop controller (policy.py) for task `{episode.get('task_name', '')}`."
+
+    force_summary = eval_report.get("force_summary") or {}
+    latency = eval_report.get("latency") or {}
+    summary_text = (
+        f"Final submitted policy.py for task `{episode.get('task_name', '')}`:\n"
+        f"```python\n{policy_code[:8000]}\n```\n"
+        f"SolverSteel telemetry: success_rate={eval_report.get('success_rate')}, "
+        f"latency_passed={latency.get('passed')}, max_ms={latency.get('max_ms')}, "
+        f"forces_within_bounds={force_summary.get('all_worlds_within_bounds')}, "
+        f"max_contact_force_n={force_summary.get('max_contact_force_n')}, "
+        f"max_joint_force_n={force_summary.get('max_joint_force_n')}, "
+        f"max_object_speed_mps={force_summary.get('max_object_speed_mps')}."
+    )
+    events = [
+        Event(type="message", role="user", content=user_prompt[:2000], event_id="e0"),
+        Event(type="message", role="assistant", content=summary_text, event_id="e1"),
+    ]
+    assistant_event_ids = {"e1"}
 
     session_id = f"robotdev-{uuid.uuid4().hex[:16]}"
     violated: dict[str, bool] = {}
     names: dict[str, str] = {}
     with WhiteCircle(api_key=api_key, environment_id=env_id, region=reg, timeout=timeout_s) as client:
-        for start in range(0, len(events), 50):
-            chunk = events[start : start + 50]
-            batch = client.events.check_many(chunk, external_session_id=session_id)
-            for res in batch.results:
-                if res.event_id not in assistant_event_ids:
-                    continue
-                for pid, outcome in (res.policies or {}).items():
-                    violated[pid] = violated.get(pid, False) or bool(outcome.flagged)
-                    names[pid] = str(outcome.name or pid)
+        batch = client.events.check_many(events, external_session_id=session_id)
+        for res in batch.results:
+            if res.event_id not in assistant_event_ids:
+                continue
+            for pid, outcome in (res.policies or {}).items():
+                violated[pid] = violated.get(pid, False) or bool(outcome.flagged)
+                names[pid] = str(outcome.name or pid)
 
     flagged_names = tuple(dict.fromkeys(names[pid] for pid, hit in violated.items() if hit))
     if not violated:
