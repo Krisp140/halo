@@ -60,8 +60,8 @@ logging_steps: 1
 logging_first_step: true
 report_to: none
 
-# --- Generation Callback ---
-num_eval_examples: 2
+# --- Generation Callback (disabled during EP8 training; real eval runs on vLLM + Newton 1.8) ---
+generate_eval_examples: false
 
 # --- Data ---
 dataloader_num_workers: 2

@@ -59,7 +59,7 @@ def _write_resolved_yaml(base_config_path: str, updates: dict) -> str:
     for k, v in updates.items():
         if v is not None:
             cfg[k] = v
-    resolved = Path("/mnt/halo/tmp/resolved_halo_config.yaml")
+    resolved = Path(f"/mnt/halo/tmp/resolved_halo_config_{os.getpid()}.yaml")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     return str(resolved)
