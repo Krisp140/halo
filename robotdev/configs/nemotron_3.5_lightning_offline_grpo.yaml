@@ -3,7 +3,7 @@
 # Used for both Unguarded (sim-only reward) and White Circle (sim + WC integrity reward) ablations.
 
 # --- Model (point to folded SFT checkpoint or previous GRPO round) ---
-model_name_or_path: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v6/checkpoint-55
+model_name_or_path: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v7b/checkpoint-40
 moe_balancing: none
 
 # --- Parallelism (EP=8: 16 experts/rank, DP=8) ---

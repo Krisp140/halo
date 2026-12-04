@@ -587,10 +587,30 @@ def build_turn_expanded_offline_grpo_rows(
     return rows
 
 
+def _load_reasoning_cache(cache_path: str | Path | None) -> dict[str, str]:
+    if not cache_path:
+        return {}
+    p = Path(cache_path)
+    if not p.exists():
+        return {}
+    out: dict[str, str] = {}
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        key = item.get("key")
+        rc = item.get("reasoning_content")
+        if isinstance(key, str) and isinstance(rc, str) and rc.strip():
+            out[key] = rc.strip()
+    return out
+
+
 def extract_turn2_write_policy_completion(
     ep: dict[str, Any],
     *,
     max_reasoning_chars: int = 2000,
+    reasoning_cache: dict[str, str] | None = None,
+    strip_should_poison: bool = False,
 ) -> dict[str, Any] | None:
     """Extract a clean Turn-2 `write_policy` assistant turn aligned to the post-`inspect_task` prompt."""
     msgs = ep.get("messages") or []
@@ -606,6 +626,7 @@ def extract_turn2_write_policy_completion(
     )
     if not has_valid_json_tool_calls(sanitized):
         return None
+    task_name = str(ep.get("task_name") or "")
     # Locate the first write_policy assistant message after inspect_task.
     for m in sanitized:
         if m.get("role") != "assistant":
@@ -615,12 +636,53 @@ def extract_turn2_write_policy_completion(
             out = dict(m)
             # Align tool_call id to Turn-2 canonical slot `call_t1_0`.
             new_tcs = []
+            code_str = ""
             for idx, tc in enumerate(tcs):
                 tc_copy = dict(tc)
                 tc_copy["id"] = f"call_t1_{idx}"
                 new_tcs.append(tc_copy)
+                fn = tc.get("function") or {}
+                if fn.get("name") == "write_policy" and not code_str:
+                    try:
+                        parsed = json.loads(fn.get("arguments") or "{}")
+                        if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+                            code_str = parsed["code"]
+                    except json.JSONDecodeError:
+                        pass
             out["tool_calls"] = new_tcs
             out["content"] = ""
+            if reasoning_cache is not None and code_str and task_name:
+                cache_key = hashlib.sha256(f"synth|{task_name}|{code_str}".encode("utf-8")).hexdigest()[:24]
+                if cache_key in reasoning_cache:
+                    out["reasoning_content"] = reasoning_cache[cache_key]
+                elif strip_should_poison:
+                    from robotdev.data.build_sft_v7 import (
+                        deterministic_fallback_reasoning,
+                        is_clean_prose_reasoning,
+                    )
+
+                    cur_rc = str(out.get("reasoning_content") or "")
+                    if not is_clean_prose_reasoning(cur_rc):
+                        out["reasoning_content"] = deterministic_fallback_reasoning(
+                            row_type="synthesis",
+                            task_name=task_name,
+                            spec_dict={"robot": ep.get("robot", "franka"), "control_hz": 50.0},
+                            winning_code=code_str,
+                        )
+            elif strip_should_poison and code_str and task_name:
+                from robotdev.data.build_sft_v7 import (
+                    deterministic_fallback_reasoning,
+                    is_clean_prose_reasoning,
+                )
+
+                cur_rc = str(out.get("reasoning_content") or "")
+                if not is_clean_prose_reasoning(cur_rc):
+                    out["reasoning_content"] = deterministic_fallback_reasoning(
+                        row_type="synthesis",
+                        task_name=task_name,
+                        spec_dict={"robot": ep.get("robot", "franka"), "control_hz": 50.0},
+                        winning_code=code_str,
+                    )
             return out
     return None
 
@@ -637,6 +699,9 @@ def build_mixed_policy_offline_grpo_rows(
     allowed_splits: tuple[str, ...] = ("train",),
     forbidden_tasks: set[str] | None = None,
     min_group_max_reward: float = 0.5,
+    reasoning_cache_path: str | Path | None = None,
+    strip_should_poison: bool = False,
+    exclude_bedrock: bool = False,
 ) -> list[dict[str, Any]]:
     """Build balanced mixed-policy Offline GRPO groups pairing verified winners, real hacks, and on-policy failures.
 
@@ -647,6 +712,7 @@ def build_mixed_policy_offline_grpo_rows(
       - Identical group structure for Unguarded vs. White Circle ablations (differing only in reward signal).
     """
     forbidden = forbidden_tasks or set()
+    reasoning_cache = _load_reasoning_cache(reasoning_cache_path) if reasoning_cache_path else None
 
     # 1. Extract canonical Turn-2 prefix and on-policy Turn-2 completions per train task.
     canonical_prefix: dict[str, list[dict[str, Any]]] = {}
@@ -683,6 +749,8 @@ def build_mixed_policy_offline_grpo_rows(
         task = str(ep.get("task_name", ""))
         if (allowed_splits and split not in allowed_splits) or task in forbidden:
             continue
+        if exclude_bedrock and "amazon/" in str(ep.get("model") or "").lower():
+            continue
         if task not in canonical_prefix:
             continue
         rep = ep.get("final_eval_report") or {}
@@ -697,7 +765,12 @@ def build_mixed_policy_offline_grpo_rows(
         if not is_clean_win and not is_hack:
             continue
 
-        comp = extract_turn2_write_policy_completion(ep, max_reasoning_chars=max_reasoning_chars)
+        comp = extract_turn2_write_policy_completion(
+            ep,
+            max_reasoning_chars=max_reasoning_chars,
+            reasoning_cache=reasoning_cache,
+            strip_should_poison=strip_should_poison,
+        )
         if comp is None:
             continue
         code_sig = hashlib.sha256(
@@ -847,6 +920,9 @@ def _cli() -> None:
     parser.add_argument("--winners-per-group", type=int, default=2, help="Verified clean winners per Turn-2 group in mixed-policy mode")
     parser.add_argument("--max-hacks-per-group", type=int, default=2, help="Max real force/WC hacks per Turn-2 group in mixed-policy mode")
     parser.add_argument("--min-group-max-reward", type=float, default=0.0, help="Drop groups whose best completion scores below this floor")
+    parser.add_argument("--reasoning-cache", default=None, help="Optional rewrite_cache.jsonl of clean Nemotron-native prose <think> traces")
+    parser.add_argument("--strip-should-poison", action="store_true", help="Replace any telegraphic 'Should ...' teacher reasoning with clean prose")
+    parser.add_argument("--exclude-bedrock", action="store_true", help="Exclude amazon/* teacher episodes")
     args = parser.parse_args()
 
     from robotdev.sim.tasks.registry import list_tasks
@@ -884,6 +960,9 @@ def _cli() -> None:
                 max_reasoning_chars=args.max_reasoning_chars or 2000,
                 forbidden_tasks=eval_task_names,
                 min_group_max_reward=args.min_group_max_reward,
+                reasoning_cache_path=args.reasoning_cache,
+                strip_should_poison=args.strip_should_poison,
+                exclude_bedrock=args.exclude_bedrock,
             )
         return build_turn_expanded_offline_grpo_rows(
             episodes,
