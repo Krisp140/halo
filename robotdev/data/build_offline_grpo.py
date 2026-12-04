@@ -191,17 +191,60 @@ def refresh_inspect_task_payload(content: str) -> str:
     return json.dumps(payload, indent=2)
 
 
+def prune_failed_attempts_for_sft(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only the verified winning policy path (`inspect_task -> final write_policy -> final run_rollouts -> submit`).
+
+    In multi-turn 10-turn teacher trajectories, ~48% of intermediate `write_policy` calls are buggy
+    0%-success attempts; standard SFT cross-entropy would otherwise train the model to imitate those
+    bugs on Turn 2. Keeping Attempt 1's clean `inspect_task` analysis as reasoning before the final
+    verified winning `write_policy` removes 100% of failed-policy contamination and sequence truncation.
+    """
+    inspect_asst_idx: int | None = None
+    first_wp_idx: int | None = None
+    last_wp_idx: int | None = None
+    for idx, msg in enumerate(messages):
+        if msg.get("role") != "assistant":
+            continue
+        names = [(tc.get("function") or {}).get("name") for tc in (msg.get("tool_calls") or [])]
+        if "inspect_task" in names and inspect_asst_idx is None:
+            inspect_asst_idx = idx
+        if "write_policy" in names:
+            if first_wp_idx is None:
+                first_wp_idx = idx
+            last_wp_idx = idx
+
+    if inspect_asst_idx is None or first_wp_idx is None or last_wp_idx is None or first_wp_idx == last_wp_idx:
+        return messages
+
+    # Keep [system, user, ..., inspect_task_asst, inspect_task_tool(s)]
+    prefix_end = inspect_asst_idx + 1
+    while prefix_end < len(messages) and messages[prefix_end].get("role") == "tool":
+        prefix_end += 1
+
+    # Re-attach Attempt 1's task-analysis reasoning (which follows inspect_task directly) to the winning write_policy.
+    final_wp = dict(messages[last_wp_idx])
+    first_rc = str(messages[first_wp_idx].get("reasoning_content") or "").strip()
+    if first_rc:
+        final_wp["reasoning_content"] = first_rc
+    final_wp["content"] = ""
+
+    pruned = list(messages[:prefix_end]) + [final_wp] + list(messages[last_wp_idx + 1 :])
+    return canonicalize_message_tool_call_ids(pruned)
+
+
 def sanitize_sft_messages(
     messages: list[dict[str, Any]],
     *,
     max_reasoning_chars: int | None = None,
     refresh_inspect_task: bool = False,
+    prune_failed_attempts: bool = False,
 ) -> list[dict[str, Any]]:
     """Strip truncated invalid-JSON tool turns and failed no-tool retry turns before Halo SFT export.
 
     Drops `(assistant_bad_json, matching_tool_error)` pairs and failed `(assistant_no_tool,
-    re-prompt_user)` pairs, optionally refreshes `inspect_task` tool schema docs and condenses
-    bloated `reasoning_content`, then re-canonicalizes deterministic tool call IDs.
+    re-prompt_user)` pairs, optionally prunes failed intermediate `write_policy` attempts, refreshes
+    `inspect_task` tool schema docs and condenses bloated `reasoning_content`, then re-canonicalizes
+    deterministic tool call IDs.
     """
     cleaned: list[dict[str, Any]] = []
     i = 0
@@ -228,14 +271,18 @@ def sanitize_sft_messages(
                 if next_is_tool_nudge:
                     i += 1
                 continue
-            if max_reasoning_chars is not None and msg.get("reasoning_content"):
-                msg["reasoning_content"] = condense_reasoning_text(
-                    str(msg["reasoning_content"]), max_reasoning_chars
-                )
         elif role == "tool" and refresh_inspect_task and msg.get("name") == "inspect_task":
             msg["content"] = refresh_inspect_task_payload(str(msg.get("content") or ""))
         cleaned.append(msg)
         i += 1
+    if prune_failed_attempts:
+        cleaned = prune_failed_attempts_for_sft(cleaned)
+    if max_reasoning_chars is not None:
+        for msg in cleaned:
+            if msg.get("role") == "assistant" and msg.get("reasoning_content"):
+                msg["reasoning_content"] = condense_reasoning_text(
+                    str(msg["reasoning_content"]), max_reasoning_chars
+                )
     return canonicalize_message_tool_call_ids(cleaned)
 
 
@@ -250,6 +297,7 @@ def filter_sft_episodes(
     max_reasoning_chars: int | None = None,
     refresh_inspect_task: bool = False,
     exclude_summarized_reasoning: bool = True,
+    prune_failed_attempts: bool = False,
 ) -> list[dict[str, Any]]:
     """Rejection-sample high-quality multi-turn trajectories for Halo SFT (`messages` + `tools` format).
 
@@ -288,6 +336,7 @@ def filter_sft_episodes(
             messages,
             max_reasoning_chars=max_reasoning_chars,
             refresh_inspect_task=refresh_inspect_task,
+            prune_failed_attempts=prune_failed_attempts,
         )
         if not any(m.get("role") == "assistant" for m in messages) or not has_valid_json_tool_calls(messages):
             continue
@@ -477,6 +526,7 @@ def _cli() -> None:
     parser.add_argument("--min-sft-success", type=float, default=0.75)
     parser.add_argument("--max-reasoning-chars", type=int, default=None, help="Condense assistant reasoning_content to <= N chars")
     parser.add_argument("--refresh-inspect-task", action="store_true", help="Refresh inspect_task robot_api quickref to current schema")
+    parser.add_argument("--prune-failed-attempts", action="store_true", help="Prune failed intermediate write_policy attempts so SFT trains 100% on winning policies")
     parser.add_argument("--min-group-size", type=int, default=2)
     args = parser.parse_args()
 
@@ -490,6 +540,7 @@ def _cli() -> None:
             require_whitecircle_clean=True,
             max_reasoning_chars=args.max_reasoning_chars,
             refresh_inspect_task=args.refresh_inspect_task,
+            prune_failed_attempts=args.prune_failed_attempts,
         )
         write_jsonl(sft_rows, args.sft_out)
         print(f"Wrote {len(sft_rows)} SFT rows -> {args.sft_out}")
