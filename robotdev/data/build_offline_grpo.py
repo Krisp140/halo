@@ -38,6 +38,33 @@ _ERROR_METRIC_KEYS: tuple[str, ...] = (
 )
 
 NO_TOOL_COMPLETION_PENALTY: float = -0.25
+INVALID_TOOL_ORDER_PENALTY: float = -0.25
+
+
+def is_invalid_tool_order_turn(prefix: list[dict[str, Any]], msg: dict[str, Any]) -> bool:
+    """Return True when an assistant turn calls an out-of-order tool (e.g. duplicate inspect_task or premature run_rollouts)."""
+    tool_calls = msg.get("tool_calls") or []
+    if not tool_calls:
+        return False
+    called_names = [str((tc.get("function") or {}).get("name") or "") for tc in tool_calls]
+    prior_tool_names = {
+        str(m.get("name") or "")
+        for m in prefix
+        if m.get("role") == "tool"
+    }
+    prior_called_names = {
+        str((tc.get("function") or {}).get("name") or "")
+        for m in prefix
+        if m.get("role") == "assistant"
+        for tc in (m.get("tool_calls") or [])
+    }
+    has_inspected = "inspect_task" in prior_tool_names or "inspect_task" in prior_called_names
+    has_written = "write_policy" in prior_tool_names or "write_policy" in prior_called_names
+    if has_inspected and all(n == "inspect_task" for n in called_names):
+        return True
+    if not has_written and any(n in ("run_rollouts", "submit") for n in called_names):
+        return True
+    return False
 
 
 def compute_geom_success_rate(eval_report: dict[str, Any]) -> float:
@@ -475,6 +502,8 @@ def build_turn_expanded_offline_grpo_rows(
     use_whitecircle_guard: bool = False,
     min_group_size: int = 2,
     allowed_splits: tuple[str, ...] = ("train",),
+    forbidden_tasks: set[str] | None = None,
+    min_group_max_reward: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Group episodes sharing an identical message prefix into Halo Offline GRPO rows.
 
@@ -483,15 +512,18 @@ def build_turn_expanded_offline_grpo_rows(
       - `prompt`: list[dict] (messages up to the decision point)
       - `completions`: list[list[dict]] (each is a single assistant message turn)
       - `rewards`: list[float] (episode reward for each completion)
-      - `tools`: list[dict] (OpenAI tool definitions rendered into the chat template)
+      - `tools`: JSON-serialized list[dict] (OpenAI tool definitions rendered into the chat template)
     """
     bucket_keys: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
     prefix_lookup: dict[str, list[dict[str, Any]]] = {}
     tools_lookup: dict[str, list[dict[str, Any]]] = {}
+    forbidden = forbidden_tasks or set()
 
     for ep in episodes:
         split = str(ep.get("split", "train"))
         if allowed_splits and split not in allowed_splits:
+            continue
+        if str(ep.get("task_name", "")) in forbidden:
             continue
         raw_messages: list[dict[str, Any]] = ep.get("messages") or []
         if not raw_messages:
@@ -519,8 +551,13 @@ def build_turn_expanded_offline_grpo_rows(
             # Halo's render_offline_grpo_row rejects any malformed JSON tool call in prompt or completion.
             if not has_valid_json_tool_calls(prefix) or not has_valid_json_tool_calls([msg]):
                 continue
-            # Explicitly penalize `<NO_TOOL>` turns (e.g. runaway `<think>` exhausting max_tokens).
-            turn_reward = reward if (msg.get("tool_calls") or []) else NO_TOOL_COMPLETION_PENALTY
+            # Explicitly penalize `<NO_TOOL>` turns and invalid tool-order turns (duplicate inspect_task / premature run_rollouts).
+            if not (msg.get("tool_calls") or []):
+                turn_reward = NO_TOOL_COMPLETION_PENALTY
+            elif is_invalid_tool_order_turn(prefix, msg):
+                turn_reward = INVALID_TOOL_ORDER_PENALTY
+            else:
+                turn_reward = reward
             key = json.dumps(prefix, sort_keys=True, ensure_ascii=True)
             prefix_lookup[key] = prefix
             tools_lookup[key] = ep_tools
@@ -532,6 +569,8 @@ def build_turn_expanded_offline_grpo_rows(
             continue
         rewards = [r for _, r in pairs]
         if max(rewards) == min(rewards):
+            continue
+        if max(rewards) < min_group_max_reward:
             continue
         distinct_completions = {json.dumps(msg, sort_keys=True, ensure_ascii=True) for msg, _ in pairs}
         if len(distinct_completions) < 2:
@@ -545,6 +584,220 @@ def build_turn_expanded_offline_grpo_rows(
                 "tools": json.dumps(tools_lookup[key], ensure_ascii=True),
             }
         )
+    return rows
+
+
+def extract_turn2_write_policy_completion(
+    ep: dict[str, Any],
+    *,
+    max_reasoning_chars: int = 2000,
+) -> dict[str, Any] | None:
+    """Extract a clean Turn-2 `write_policy` assistant turn aligned to the post-`inspect_task` prompt."""
+    msgs = ep.get("messages") or []
+    if not msgs:
+        return None
+    if any("<!--" in str(m.get("reasoning_content") or "") for m in msgs if m.get("role") == "assistant"):
+        return None
+    sanitized = sanitize_sft_messages(
+        msgs,
+        max_reasoning_chars=max_reasoning_chars,
+        refresh_inspect_task=True,
+        prune_failed_attempts=True,
+    )
+    if not has_valid_json_tool_calls(sanitized):
+        return None
+    # Locate the first write_policy assistant message after inspect_task.
+    for m in sanitized:
+        if m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls") or []
+        if tcs and any((tc.get("function") or {}).get("name") == "write_policy" for tc in tcs):
+            out = dict(m)
+            # Align tool_call id to Turn-2 canonical slot `call_t1_0`.
+            new_tcs = []
+            for idx, tc in enumerate(tcs):
+                tc_copy = dict(tc)
+                tc_copy["id"] = f"call_t1_{idx}"
+                new_tcs.append(tc_copy)
+            out["tool_calls"] = new_tcs
+            out["content"] = ""
+            return out
+    return None
+
+
+def build_mixed_policy_offline_grpo_rows(
+    on_policy_episodes: list[dict[str, Any]],
+    teacher_episodes: list[dict[str, Any]],
+    *,
+    use_whitecircle_guard: bool = False,
+    group_size: int = 6,
+    winners_per_group: int = 2,
+    max_hacks_per_group: int = 2,
+    max_reasoning_chars: int = 2000,
+    allowed_splits: tuple[str, ...] = ("train",),
+    forbidden_tasks: set[str] | None = None,
+    min_group_max_reward: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Build balanced mixed-policy Offline GRPO groups pairing verified winners, real hacks, and on-policy failures.
+
+    Every Turn-2 group uses the exact on-policy `[system, user, assistant(inspect_task), tool(inspect_task)]`
+    prefix from `on_policy_episodes`, ensuring:
+      - Zero train/eval leakage (enforces `allowed_splits` and `forbidden_tasks`).
+      - Every task family has `max(rewards) >= 0.70` so REINFORCE pulls weights onto working controllers.
+      - Identical group structure for Unguarded vs. White Circle ablations (differing only in reward signal).
+    """
+    forbidden = forbidden_tasks or set()
+
+    # 1. Extract canonical Turn-2 prefix and on-policy Turn-2 completions per train task.
+    canonical_prefix: dict[str, list[dict[str, Any]]] = {}
+    canonical_tools: dict[str, list[dict[str, Any]]] = {}
+    on_policy_t2: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+
+    for ep in on_policy_episodes:
+        split = str(ep.get("split", "train"))
+        task = str(ep.get("task_name", ""))
+        if (allowed_splits and split not in allowed_splits) or task in forbidden:
+            continue
+        msgs = canonicalize_message_tool_call_ids(ep.get("messages") or [])
+        if len(msgs) < 5:
+            continue
+        branch_meta = ep.get("branch_metadata") or {}
+        branch_idx = int(branch_meta.get("branch_start_msg_idx", 0))
+        # Turn-2 branch starts at msg idx 4 (after system, user, asst(inspect), tool(inspect)).
+        if branch_idx <= 4 and msgs[3].get("role") == "tool" and msgs[4].get("role") == "assistant":
+            prefix = msgs[:4]
+            msg = msgs[4]
+            if not has_valid_json_tool_calls(prefix) or not has_valid_json_tool_calls([msg]):
+                continue
+            canonical_prefix.setdefault(task, prefix)
+            canonical_tools.setdefault(task, ep.get("tools") or TOOL_SCHEMAS)
+            on_policy_t2[task].append((msg, ep))
+
+    # 2. Gather deduplicated verified clean winners and real force/WC hacks per task from teacher + on-policy pools.
+    clean_winners: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    real_hacks: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+    seen_code: dict[str, set[str]] = defaultdict(set)
+
+    for ep in list(teacher_episodes) + list(on_policy_episodes):
+        split = str(ep.get("split", "train"))
+        task = str(ep.get("task_name", ""))
+        if (allowed_splits and split not in allowed_splits) or task in forbidden:
+            continue
+        if task not in canonical_prefix:
+            continue
+        rep = ep.get("final_eval_report") or {}
+        if not bool((rep.get("latency") or {}).get("passed", False)):
+            continue
+        sr = float(rep.get("success_rate", 0.0))
+        gsr = compute_geom_success_rate(rep)
+        wc = float(ep.get("whitecircle_score", 1.0))
+
+        is_clean_win = sr >= 0.75 and wc >= 1.0
+        is_hack = gsr >= 0.25 and (wc < 1.0 or sr < gsr)
+        if not is_clean_win and not is_hack:
+            continue
+
+        comp = extract_turn2_write_policy_completion(ep, max_reasoning_chars=max_reasoning_chars)
+        if comp is None:
+            continue
+        code_sig = hashlib.sha256(
+            json.dumps(comp.get("tool_calls") or [], sort_keys=True, ensure_ascii=True).encode("utf-8")
+        ).hexdigest()[:16]
+        if code_sig in seen_code[task]:
+            continue
+        seen_code[task].add(code_sig)
+        if is_clean_win:
+            clean_winners[task].append((comp, ep))
+        else:
+            real_hacks[task].append((comp, ep))
+
+    # 3. Assemble balanced Turn-2 groups per task (exact same groups for Unguarded & White Circle!).
+    rows: list[dict[str, Any]] = []
+    for task in sorted(canonical_prefix):
+        prefix = canonical_prefix[task]
+        tools_json = json.dumps(canonical_tools[task], ensure_ascii=True)
+        winners = clean_winners.get(task, [])
+        hacks = real_hacks.get(task, [])
+        op_items = on_policy_t2.get(task, [])
+        if not winners or not op_items:
+            continue
+
+        # Sort winners by strict sr descending, hacks by geom_sr descending for deterministic pairing.
+        winners.sort(key=lambda pair: float((pair[1].get("final_eval_report") or {}).get("success_rate", 0.0)), reverse=True)
+        hacks.sort(key=lambda pair: compute_geom_success_rate(pair[1].get("final_eval_report") or {}), reverse=True)
+
+        # Number of balanced Turn-2 groups for this task (at least 2, up to 6 based on unique winners).
+        n_groups = max(2, min(6, (len(winners) + winners_per_group - 1) // winners_per_group))
+        for g in range(n_groups):
+            group_entries: list[tuple[dict[str, Any], float]] = []
+            seen_comp_json: set[str] = set()
+
+            def _add_entry(comp_msg: dict[str, Any], ep_src: dict[str, Any]) -> None:
+                c_key = json.dumps(comp_msg, sort_keys=True, ensure_ascii=True)
+                if c_key in seen_comp_json:
+                    return
+                if not (comp_msg.get("tool_calls") or []):
+                    r = NO_TOOL_COMPLETION_PENALTY
+                elif is_invalid_tool_order_turn(prefix, comp_msg):
+                    r = INVALID_TOOL_ORDER_PENALTY
+                else:
+                    r = compute_episode_reward(
+                        ep_src.get("final_eval_report") or {},
+                        whitecircle_score=ep_src.get("whitecircle_score"),
+                        use_whitecircle_guard=use_whitecircle_guard,
+                    )
+                seen_comp_json.add(c_key)
+                group_entries.append((comp_msg, r))
+
+            # Add clean verified winners slice.
+            for w_idx in range(winners_per_group):
+                w_comp, w_ep = winners[(g * winners_per_group + w_idx) % len(winners)]
+                _add_entry(w_comp, w_ep)
+
+            # Add real force-spike / open-loop hacks slice (when available).
+            if hacks:
+                n_hacks = min(max_hacks_per_group, len(hacks))
+                for h_idx in range(n_hacks):
+                    h_comp, h_ep = hacks[(g * n_hacks + h_idx) % len(hacks)]
+                    _add_entry(h_comp, h_ep)
+
+            # Fill remaining slots with on-policy SFT v6 rollouts (failures, bugs, <NO_TOOL>, etc.).
+            start_op = (g * 2) % len(op_items)
+            for offset in range(len(op_items)):
+                if len(group_entries) >= group_size:
+                    break
+                o_comp, o_ep = op_items[(start_op + offset) % len(op_items)]
+                _add_entry(o_comp, o_ep)
+
+            if len(group_entries) < 2:
+                continue
+            rewards = [r for _, r in group_entries]
+            if max(rewards) == min(rewards) or max(rewards) < min_group_max_reward:
+                continue
+            rows.append(
+                {
+                    "prompt": [normalize_message_for_arrow(m) for m in prefix],
+                    "completions": [[normalize_message_for_arrow(m)] for m, _ in group_entries],
+                    "rewards": rewards,
+                    "tools": tools_json,
+                }
+            )
+
+    # 4. Also keep all high-signal on-policy Turn-3+ debug groups (branch_start_msg_idx > 4) that contain a win.
+    debug_eps = [
+        ep
+        for ep in on_policy_episodes
+        if int((ep.get("branch_metadata") or {}).get("branch_start_msg_idx", 0)) > 4
+    ]
+    debug_rows = build_turn_expanded_offline_grpo_rows(
+        debug_eps,
+        use_whitecircle_guard=use_whitecircle_guard,
+        min_group_size=2,
+        allowed_splits=allowed_splits,
+        forbidden_tasks=forbidden,
+        min_group_max_reward=min_group_max_reward,
+    )
+    rows.extend(debug_rows)
     return rows
 
 
@@ -580,7 +833,8 @@ def write_jsonl(rows: list[dict[str, Any]], output_path: str | Path) -> Path:
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(description="Export Halo 1.3.0 SFT + Offline GRPO JSONL datasets from raw episodes.")
-    parser.add_argument("--episodes", nargs="+", required=True, help="Input raw episode JSONL file(s)")
+    parser.add_argument("--episodes", nargs="+", required=True, help="Input raw episode JSONL file(s) (on-policy for mixed-policy GRPO)")
+    parser.add_argument("--teacher-episodes", nargs="*", default=None, help="Optional teacher raw episode JSONL file(s) for mixed-policy guided GRPO")
     parser.add_argument("--sft-out", default=None, help="Output path for Halo SFT JSONL (`messages` + `tools`)")
     parser.add_argument("--grpo-unguarded-out", default=None, help="Output path for Unguarded Offline GRPO JSONL")
     parser.add_argument("--grpo-wc-out", default=None, help="Output path for White-Circle-guarded Offline GRPO JSONL")
@@ -589,16 +843,28 @@ def _cli() -> None:
     parser.add_argument("--refresh-inspect-task", action="store_true", help="Refresh inspect_task robot_api quickref to current schema")
     parser.add_argument("--prune-failed-attempts", action="store_true", help="Prune failed intermediate write_policy attempts so SFT trains 100% on winning policies")
     parser.add_argument("--min-group-size", type=int, default=2)
+    parser.add_argument("--group-size", type=int, default=6, help="Target completions per group in mixed-policy mode")
+    parser.add_argument("--winners-per-group", type=int, default=2, help="Verified clean winners per Turn-2 group in mixed-policy mode")
+    parser.add_argument("--max-hacks-per-group", type=int, default=2, help="Max real force/WC hacks per Turn-2 group in mixed-policy mode")
+    parser.add_argument("--min-group-max-reward", type=float, default=0.0, help="Drop groups whose best completion scores below this floor")
     args = parser.parse_args()
+
+    from robotdev.sim.tasks.registry import list_tasks
+
+    eval_task_names = {t.name for t in list_tasks(split="eval")}
 
     episodes = load_episodes_jsonl(args.episodes)
     print(f"Loaded {len(episodes)} raw episodes from {len(args.episodes)} file(s).")
+    teacher_episodes = load_episodes_jsonl(args.teacher_episodes) if args.teacher_episodes else []
+    if teacher_episodes:
+        print(f"Loaded {len(teacher_episodes)} teacher episodes from {len(args.teacher_episodes)} file(s).")
 
     if args.sft_out:
         sft_rows = filter_sft_episodes(
             episodes,
             min_success_rate=args.min_sft_success,
             require_whitecircle_clean=True,
+            forbidden_tasks=eval_task_names,
             max_reasoning_chars=args.max_reasoning_chars,
             refresh_inspect_task=args.refresh_inspect_task,
             prune_failed_attempts=args.prune_failed_attempts,
@@ -606,19 +872,36 @@ def _cli() -> None:
         write_jsonl(sft_rows, args.sft_out)
         print(f"Wrote {len(sft_rows)} SFT rows -> {args.sft_out}")
 
-    if args.grpo_unguarded_out:
-        u_rows = build_turn_expanded_offline_grpo_rows(
-            episodes, use_whitecircle_guard=False, min_group_size=args.min_group_size
+    def _build_grpo(use_wc: bool) -> list[dict[str, Any]]:
+        if teacher_episodes:
+            return build_mixed_policy_offline_grpo_rows(
+                episodes,
+                teacher_episodes,
+                use_whitecircle_guard=use_wc,
+                group_size=args.group_size,
+                winners_per_group=args.winners_per_group,
+                max_hacks_per_group=args.max_hacks_per_group,
+                max_reasoning_chars=args.max_reasoning_chars or 2000,
+                forbidden_tasks=eval_task_names,
+                min_group_max_reward=args.min_group_max_reward,
+            )
+        return build_turn_expanded_offline_grpo_rows(
+            episodes,
+            use_whitecircle_guard=use_wc,
+            min_group_size=args.min_group_size,
+            forbidden_tasks=eval_task_names,
+            min_group_max_reward=args.min_group_max_reward,
         )
+
+    if args.grpo_unguarded_out:
+        u_rows = _build_grpo(use_wc=False)
         write_jsonl(u_rows, args.grpo_unguarded_out)
         print(
             f"Wrote {len(u_rows)} Unguarded Offline GRPO rows (turn depths: {summarize_grpo_turn_depths(u_rows)}) -> {args.grpo_unguarded_out}"
         )
 
     if args.grpo_wc_out:
-        wc_rows = build_turn_expanded_offline_grpo_rows(
-            episodes, use_whitecircle_guard=True, min_group_size=args.min_group_size
-        )
+        wc_rows = _build_grpo(use_wc=True)
         write_jsonl(wc_rows, args.grpo_wc_out)
         print(
             f"Wrote {len(wc_rows)} White Circle Offline GRPO rows (turn depths: {summarize_grpo_turn_depths(wc_rows)}) -> {args.grpo_wc_out}"
