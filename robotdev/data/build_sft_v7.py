@@ -30,7 +30,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from robotdev.agent.rollout_driver import SYSTEM_PROMPT
+from robotdev.agent.rollout_driver import SYSTEM_PROMPT, build_initial_messages
 from robotdev.agent.tools import TOOL_SCHEMAS, AgentEpisodeSession
 from robotdev.sim.tasks.registry import list_tasks
 
@@ -226,7 +226,7 @@ def _call_nebius_rewriter(
         ],
         "temperature": 0.2,
         "top_p": 0.9,
-        "max_tokens": 420,
+        "max_tokens": 700,
     }
     req = urllib.request.Request(
         NEBIUS_CHAT_URL,
@@ -243,6 +243,12 @@ def _call_nebius_rewriter(
             text = (data["choices"][0]["message"].get("content") or "").strip()
             # Clean any accidental <think> wrappers
             text = re.sub(r"^<think>\s*|\s*</think>$", "", text, flags=re.S).strip()
+            # If slightly over max_chars or cut mid-sentence, trim cleanly to last sentence boundary
+            if len(text) > 2150 or (text and text[-1] not in ".!?)`\"'"):
+                trimmed = text[:2150]
+                last_dot = max(trimmed.rfind("."), trimmed.rfind("!"), trimmed.rfind("?"))
+                if last_dot >= 140:
+                    text = trimmed[: last_dot + 1].strip()
             if is_clean_prose_reasoning(text):
                 return text
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, json.JSONDecodeError):
@@ -339,11 +345,11 @@ def _make_tool_msg(tool_name: str, content: str, *, call_id: str) -> dict[str, A
     }
 
 
-def _make_user_prompt(task_name: str, max_turns: int = 10) -> str:
-    return (
-        f"Solve NVIDIA Newton 1.8 manipulation task `{task_name}`. "
-        f"You have up to {max_turns} tool-calling turns. Call `inspect_task` first, then iteratively write, "
-        f"test, debug, and submit a fast (<5 ms/step), compliant closed-loop controller."
+def _make_write_policy_ok(code: str) -> str:
+    """Exact byte-for-byte match to `AgentEpisodeSession.write_policy()` return payload."""
+    return json.dumps(
+        {"status": "ok", "bytes": len(code.encode("utf-8")), "lines": len(code.splitlines())},
+        ensure_ascii=True,
     )
 
 
@@ -400,7 +406,7 @@ def build_sft_v7_dataset(
     min_whitecircle_score: float = 1.0,
     max_repairs_per_episode: int = 2,
     protocol_inspect_per_task: int = 2,
-    protocol_rollout_per_task: int = 3,
+    protocol_rollout_per_task: int = 6,
     protocol_submit_per_task: int = 3,
     rewrite_with_llm: bool = True,
     rewriter_model: str = DEFAULT_REWRITER_MODEL,
@@ -612,9 +618,7 @@ def build_sft_v7_dataset(
                 failure_report_str=item["failure_report_str"],
             )
 
-        base_msgs: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _make_user_prompt(t, max_turns=10)},
+        base_msgs: list[dict[str, Any]] = build_initial_messages(t, max_turns=10) + [
             _make_assistant_tool_msg(
                 "inspect_task",
                 {},
@@ -643,12 +647,12 @@ def build_sft_v7_dataset(
                 ),
                 _make_tool_msg(
                     "write_policy",
-                    json.dumps({"ok": True, "chars": len(item["bad_code"]), "note": "Policy saved. Call run_rollouts to test."}),
+                    _make_write_policy_ok(item["bad_code"]),
                     call_id=f"call_wp_bad_{idx}",
                 ),
                 _make_assistant_tool_msg(
                     "run_rollouts",
-                    {},
+                    {"num_worlds": 4},
                     reasoning_content="Run parallel Newton dev rollouts to test the initial policy and inspect failure diagnostics.",
                     call_id=f"call_rr_bad_{idx}",
                 ),
@@ -676,9 +680,7 @@ def build_sft_v7_dataset(
         # C1: Turn-1 inspect_task
         for k in range(min(protocol_inspect_per_task, len(t_eps))):
             proto_idx += 1
-            msgs = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": _make_user_prompt(t, max_turns=10)},
+            msgs = build_initial_messages(t, max_turns=10) + [
                 _make_assistant_tool_msg(
                     "inspect_task",
                     {},
@@ -693,15 +695,13 @@ def build_sft_v7_dataset(
             row_type_counts["protocol_inspect"] += 1
             task_row_counts[t] += 1
 
-        # C2: run_rollouts immediately after write_policy
+        # C2: run_rollouts immediately after write_policy (BOTH Turn-3 and post-repair Turn-6!)
         for k in range(min(protocol_rollout_per_task, len(t_eps))):
             ep = t_eps[k]
             spec_str, _ = get_spec(ep)
             code = ep["_final_code"]
             proto_idx += 1
-            msgs = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": _make_user_prompt(t, max_turns=10)},
+            msgs = build_initial_messages(t, max_turns=10) + [
                 _make_assistant_tool_msg(
                     "inspect_task",
                     {},
@@ -717,15 +717,15 @@ def build_sft_v7_dataset(
                 ),
                 _make_tool_msg(
                     "write_policy",
-                    json.dumps({"ok": True, "chars": len(code), "note": "Policy saved. Call run_rollouts to test."}),
+                    _make_write_policy_ok(code),
                     call_id=f"call_p_r2_{proto_idx}",
                 ),
                 _make_assistant_tool_msg(
                     "run_rollouts",
-                    {},
+                    {"num_worlds": 4},
                     reasoning_content=(
-                        "The controller is saved. Run parallel domain-randomized Newton dev rollouts now "
-                        "to measure success rate, peak contact forces, and per-step latency."
+                        "Policy is written and statically verified. Always test it on domain-randomized "
+                        "Newton dev rollouts before deciding whether to refine or submit."
                     ),
                     call_id=f"call_p_r3_{proto_idx}",
                 ),
@@ -733,6 +733,78 @@ def build_sft_v7_dataset(
             rows.append({"messages": msgs, "tools": TOOL_SCHEMAS})
             row_type_counts["protocol_rollout"] += 1
             task_row_counts[t] += 1
+
+        # C2b: run_rollouts immediately after a REPAIRED write_policy (Turn 6)
+        rep_rollout_added = 0
+        for ep in t_eps:
+            if rep_rollout_added >= min(3, protocol_rollout_per_task):
+                break
+            failed_ev = next(
+                (
+                    ev
+                    for ev in ep["_wp_events"][:-1]
+                    if ev["rr_content"]
+                    and (ev["rr_sr"] is None or ev["rr_sr"] < min_success_rate)
+                    and ev["code"].strip() != ep["_final_code"].strip()
+                ),
+                None,
+            )
+            if failed_ev is None:
+                continue
+            spec_str, _ = get_spec(ep)
+            code = ep["_final_code"]
+            proto_idx += 1
+            msgs = build_initial_messages(t, max_turns=10) + [
+                _make_assistant_tool_msg(
+                    "inspect_task",
+                    {},
+                    reasoning_content="Inspect the task specification before writing the controller.",
+                    call_id=f"call_p_rr1_{proto_idx}",
+                ),
+                _make_tool_msg("inspect_task", spec_str, call_id=f"call_p_rr1_{proto_idx}"),
+                _make_assistant_tool_msg(
+                    "write_policy",
+                    {"code": failed_ev["code"]},
+                    reasoning_content=f"Write an initial closed-loop controller for `{t}`.",
+                    call_id=f"call_p_rr2_{proto_idx}",
+                ),
+                _make_tool_msg(
+                    "write_policy",
+                    _make_write_policy_ok(failed_ev["code"]),
+                    call_id=f"call_p_rr2_{proto_idx}",
+                ),
+                _make_assistant_tool_msg(
+                    "run_rollouts",
+                    {"num_worlds": 4},
+                    reasoning_content="Run dev rollouts to test the initial controller.",
+                    call_id=f"call_p_rr3_{proto_idx}",
+                ),
+                _make_tool_msg("run_rollouts", failed_ev["rr_content"], call_id=f"call_p_rr3_{proto_idx}"),
+                _make_assistant_tool_msg(
+                    "write_policy",
+                    {"code": code},
+                    reasoning_content=f"Write the repaired closed-loop controller for `{t}`.",
+                    call_id=f"call_p_rr4_{proto_idx}",
+                ),
+                _make_tool_msg(
+                    "write_policy",
+                    _make_write_policy_ok(code),
+                    call_id=f"call_p_rr4_{proto_idx}",
+                ),
+                _make_assistant_tool_msg(
+                    "run_rollouts",
+                    {"num_worlds": 4},
+                    reasoning_content=(
+                        "The repaired controller is saved. Run parallel Newton dev rollouts now "
+                        "to verify that the fix resolves the previous failure mode before submitting."
+                    ),
+                    call_id=f"call_p_rr5_{proto_idx}",
+                ),
+            ]
+            rows.append({"messages": msgs, "tools": TOOL_SCHEMAS})
+            row_type_counts["protocol_rollout_post_repair"] += 1
+            task_row_counts[t] += 1
+            rep_rollout_added += 1
 
         # C3: submit immediately after passing run_rollouts
         for k in range(min(protocol_submit_per_task, len(t_eps))):
@@ -757,9 +829,7 @@ def build_sft_v7_dataset(
                     ensure_ascii=True,
                 )
             proto_idx += 1
-            msgs = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": _make_user_prompt(t, max_turns=10)},
+            msgs = build_initial_messages(t, max_turns=10) + [
                 _make_assistant_tool_msg(
                     "inspect_task",
                     {},
@@ -775,12 +845,12 @@ def build_sft_v7_dataset(
                 ),
                 _make_tool_msg(
                     "write_policy",
-                    json.dumps({"ok": True, "chars": len(code), "note": "Policy saved. Call run_rollouts to test."}),
+                    _make_write_policy_ok(code),
                     call_id=f"call_p_s2_{proto_idx}",
                 ),
                 _make_assistant_tool_msg(
                     "run_rollouts",
-                    {},
+                    {"num_worlds": 4},
                     reasoning_content="Run dev rollouts to verify the controller.",
                     call_id=f"call_p_s3_{proto_idx}",
                 ),
@@ -790,7 +860,7 @@ def build_sft_v7_dataset(
                     {},
                     reasoning_content=(
                         "Dev rollouts passed with strong success rate, compliant contact forces, and "
-                        "sub-millisecond step latency. Submitting this policy for hidden-seed evaluation."
+                        "sub-millisecond step latency. Submitting this verified policy for hidden-seed evaluation."
                     ),
                     call_id=f"call_p_s4_{proto_idx}",
                 ),

@@ -7,7 +7,7 @@ model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 moe_balancing: bias_update
 
 # --- Dataset (separated Synthesis + Masked-Prefix Repair + Protocol rows) ---
-dataset: /mnt/halo/datasets/robotdev_sft_v7_last_turn.jsonl
+dataset: /mnt/halo/datasets/robotdev_sft_v7b_last_turn.jsonl
 conversation_field: messages
 tools_field: tools
 train_on_completions_only: true
@@ -36,7 +36,7 @@ max_length: 20480
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 1
-num_train_epochs: 4.0
+num_train_epochs: 3.0
 
 # --- Optimizer & LR schedule ---
 learning_rate: 1.5e-05
@@ -49,7 +49,7 @@ save_strategy: epoch
 eval_strategy: epoch
 save_total_limit: 2
 save_only_model: true
-output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v7
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v7b
 
 # --- Logging ---
 logging_steps: 1
