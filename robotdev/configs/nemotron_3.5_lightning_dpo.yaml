@@ -1,0 +1,70 @@
+# Robot-Dev Agent — SFT-Anchored DPO (`[sigmoid, sft]`) on NVIDIA Nemotron 3.5 Lightning (EP=8 on Modal H200:8)
+# Derived from examples/preference/nemotron_h/dpo-nemotron-3.5-lightning-tulu3-prefmix-ep8.yaml (Halo 1.3.0).
+# Combines `sigmoid` preference contrast (White Circle clean vs. force/open-loop hacks, or Unguarded geom pass vs. fail)
+# with an explicit `sft` NLL anchor on `chosen` to preserve Python syntax and control skills while eliminating hacks.
+
+# --- Model (start from clean SFT v7b Ep2 checkpoint) ---
+model_name_or_path: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v7b/checkpoint-40
+moe_balancing: bias_update
+
+# --- Parallelism (EP=8: 16 experts/rank, DP=8) ---
+expert_parallel_size: 8
+
+# --- Freeze all 23 Mamba-2 recurrent layers; train Attention + 29.4B routed MoE experts ---
+use_peft: false
+freeze_layers_patterns:
+  - "*.mixer.in_proj*"
+  - "*.mixer.out_proj*"
+  - "*.mixer.conv1d*"
+  - "*.mixer.A_log"
+  - "*.mixer.D"
+  - "*.mixer.dt_bias"
+
+# --- Dataset (override via CLI for White Circle vs. Unguarded ablation) ---
+dataset: /mnt/halo/datasets/robotdev_dpo_whitecircle.jsonl
+tools_field: tools
+test_size: 0.05
+
+# --- DPO Hyperparameters (SFT-anchored RPO/DPO; precompute ref logprobs once in fp32) ---
+beta: 0.1
+loss_type:
+  - sigmoid
+  - sft
+loss_weights:
+  - 1.0
+  - 0.5
+precompute_ref_log_probs: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 2.0
+gradient_accumulation_steps: 2
+gradient_checkpointing: true
+learning_rate: 5.0e-07
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 3
+
+# --- Sequence Lengths ---
+# DPO truncates prompt+completion to max_length (keep_start); 12288 fits every Turn-2 synthesis pair cleanly.
+max_length: 12288
+
+# --- Output ---
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-dpo-v1-whitecircle
+save_strategy: epoch
+eval_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging & Eval Generation ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+generate_eval_examples: false
+
+# --- Data ---
+dataloader_num_workers: 2
+
+# --- Tokens ---
+pad_token: <unk>

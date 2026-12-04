@@ -154,3 +154,49 @@ def run_offline_grpo(
     if proc.returncode != 0:
         raise RuntimeError(f"Halo Offline GRPO failed with exit code {proc.returncode}")
     return proc.returncode
+
+
+@app.function(
+    image=image,
+    gpu="H200:8",
+    volumes={"/mnt/halo": volume},
+    secrets=_SECRETS,
+    timeout=12 * 3600,
+)
+def run_dpo(
+    dataset_path: str = "/mnt/halo/datasets/robotdev_dpo_whitecircle.jsonl",
+    config_path: str = "/workspace/robotdev/configs/nemotron_3.5_lightning_dpo.yaml",
+    model_path: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v7b/checkpoint-40",
+    output_dir: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-dpo-v1-whitecircle",
+    max_steps: int = -1,
+    seed: int = 42,
+    overwrite_output_dir: bool = False,
+) -> int:
+    """Run Halo 1.3.0 EP8 SFT-anchored DPO (`[sigmoid, sft]`) on Nemotron 3.5 Lightning."""
+    import subprocess
+
+    volume.reload()
+    _ensure_volume_dirs()
+    os.chdir("/workspace")
+
+    updates = {
+        "dataset": dataset_path,
+        "model_name_or_path": model_path,
+        "output_dir": output_dir,
+        "seed": seed,
+        "report_to": "none",
+        "overwrite_output_dir": overwrite_output_dir,
+    }
+    if max_steps > 0:
+        updates["max_steps"] = max_steps
+        if max_steps <= 5:
+            updates["save_strategy"] = "no"
+            updates["eval_strategy"] = "no"
+
+    resolved_cfg = _write_resolved_yaml(config_path, updates)
+    cmd = ["torchrun", "--nproc_per_node=8", "scripts/training/preference/dpo.py", resolved_cfg]
+    proc = subprocess.run(cmd, check=False)
+    volume.commit()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Halo DPO failed with exit code {proc.returncode}")
+    return proc.returncode
