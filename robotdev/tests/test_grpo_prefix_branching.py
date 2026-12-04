@@ -84,7 +84,10 @@ def test_offline_grpo_attaches_tools_and_canonicalizes_legacy_ids() -> None:
     )
     assert len(rows) == 1
     assert summarize_grpo_turn_depths(rows) == {2: 1}
-    assert rows[0]["tools"] == TOOL_SCHEMAS
+    assert json.loads(rows[0]["tools"]) == TOOL_SCHEMAS
+    expected_keys = {"role", "content", "reasoning_content", "tool_call_id", "name", "tool_calls"}
+    assert all(set(m.keys()) == expected_keys for m in rows[0]["prompt"])
+    assert all(set(c[0].keys()) == expected_keys for c in rows[0]["completions"])
     assert rows[0]["prompt"][2]["tool_calls"][0]["id"] == "call_t0_0"
     assert rows[0]["prompt"][3]["tool_call_id"] == "call_t0_0"
 
@@ -220,6 +223,6 @@ def test_prefix_branching_grpo_collector_generates_coding_and_debug_groups_on_gp
     grpo_lines = [json.loads(line) for line in (tmp_path / "robotdev_offline_grpo_unguarded.jsonl").read_text().splitlines() if line.strip()]
     assert len(grpo_lines) >= 2
     for row in grpo_lines:
-        assert row["tools"] == TOOL_SCHEMAS
+        assert json.loads(row["tools"]) == TOOL_SCHEMAS
         assert len(row["completions"]) >= 2
         assert max(row["rewards"]) > min(row["rewards"])

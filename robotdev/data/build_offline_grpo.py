@@ -436,6 +436,39 @@ def canonicalize_message_tool_call_ids(messages: list[dict[str, Any]]) -> list[d
     return out
 
 
+def normalize_message_for_arrow(msg: dict[str, Any]) -> dict[str, Any]:
+    """Emit a uniform message dict schema so HuggingFace `datasets` >=5.0 infers an Arrow struct.
+
+    Without uniform keys across messages, `datasets 5.0.1` infers `List(Json(decode=True))` for
+    `prompt` and `List(List(Json(decode=True)))` for `completions`, which causes `Dataset.map()`
+    to split rendered strings into lists of single characters when overwriting those columns.
+    """
+    raw_calls = msg.get("tool_calls")
+    norm_calls: list[dict[str, Any]] | None = None
+    if isinstance(raw_calls, list) and raw_calls:
+        norm_calls = [
+            {
+                "id": str(tc.get("id") or ""),
+                "type": str(tc.get("type") or "function"),
+                "function": {
+                    "name": str((tc.get("function") or {}).get("name") or ""),
+                    "arguments": str((tc.get("function") or {}).get("arguments") or "{}"),
+                },
+            }
+            for tc in raw_calls
+        ]
+    return {
+        "role": str(msg.get("role") or ""),
+        "content": "" if msg.get("content") is None else str(msg.get("content")),
+        "reasoning_content": (
+            None if msg.get("reasoning_content") is None else str(msg.get("reasoning_content"))
+        ),
+        "tool_call_id": None if msg.get("tool_call_id") is None else str(msg.get("tool_call_id")),
+        "name": None if msg.get("name") is None else str(msg.get("name")),
+        "tool_calls": norm_calls,
+    }
+
+
 def build_turn_expanded_offline_grpo_rows(
     episodes: list[dict[str, Any]],
     *,
@@ -503,13 +536,13 @@ def build_turn_expanded_offline_grpo_rows(
         distinct_completions = {json.dumps(msg, sort_keys=True, ensure_ascii=True) for msg, _ in pairs}
         if len(distinct_completions) < 2:
             continue
-        completions = [[msg] for msg, _ in pairs]
+        completions = [[normalize_message_for_arrow(msg)] for msg, _ in pairs]
         rows.append(
             {
-                "prompt": prefix_lookup[key],
+                "prompt": [normalize_message_for_arrow(m) for m in prefix_lookup[key]],
                 "completions": completions,
                 "rewards": rewards,
-                "tools": tools_lookup[key],
+                "tools": json.dumps(tools_lookup[key], ensure_ascii=True),
             }
         )
     return rows

@@ -16,9 +16,29 @@ def _make_episode(policy_code: str, success_rate: float, latency_ok: bool, wc_sc
         "messages": [
             {"role": "system", "content": "You are a Robot-Dev Agent."},
             {"role": "user", "content": "Solve moving_puck_intercept."},
-            {"role": "assistant", "content": f"```python\n{policy_code}\n```"},
-            {"role": "tool", "content": f'{{"success_rate": {success_rate}}}'},
-            {"role": "assistant", "content": "Submitting final policy."},
+            {
+                "role": "assistant",
+                "content": f"Writing {policy_code}",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "write_policy", "arguments": f'{{"code": "{policy_code}"}}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "name": "write_policy", "content": f'{{"success_rate": {success_rate}}}'},
+            {
+                "role": "assistant",
+                "content": "Submitting final policy.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "submit", "arguments": "{}"},
+                    }
+                ],
+            },
         ],
         "final_eval_report": {
             "success_rate": success_rate,
