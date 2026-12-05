@@ -221,17 +221,18 @@ def collect_branched_grpo_rollouts(
             # Stage 2: Extract up to `debug_branches_per_batch` failed run_rollouts prefixes and branch G debuggers.
             debug_candidates: list[tuple[str, dict[str, Any]]] = []
             seen_prefix_hashes: set[str] = set()
-            for ep in turn2_episodes:
-                bp = extract_failed_rollout_branch_point(ep)
-                if bp is None or bp["start_turn_idx"] >= max_turns:
-                    continue
-                p_sig = json.dumps(bp["prefix"], sort_keys=True, ensure_ascii=True)
-                if p_sig in seen_prefix_hashes:
-                    continue
-                seen_prefix_hashes.add(p_sig)
-                debug_candidates.append((str(ep["episode_id"]), bp))
-                if len(debug_candidates) >= debug_branches_per_batch:
-                    break
+            if debug_branches_per_batch > 0:
+                for ep in turn2_episodes:
+                    bp = extract_failed_rollout_branch_point(ep)
+                    if bp is None or bp["start_turn_idx"] >= max_turns:
+                        continue
+                    p_sig = json.dumps(bp["prefix"], sort_keys=True, ensure_ascii=True)
+                    if p_sig in seen_prefix_hashes:
+                        continue
+                    seen_prefix_hashes.add(p_sig)
+                    debug_candidates.append((str(ep["episode_id"]), bp))
+                    if len(debug_candidates) >= debug_branches_per_batch:
+                        break
 
             debug_jobs: list[dict[str, Any]] = []
             for d_idx, (parent_id, bp) in enumerate(debug_candidates):
