@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 from robotdev.agent.eval_suite import (
+    EVAL_DEV_SEED_BASE,
+    EVAL_HIDDEN_SEED_BASE,
     compute_dev_selection_metrics,
+    count_no_tool_turns,
     format_summary_markdown,
     select_best_of_k_by_dev_wc,
 )
@@ -91,6 +94,8 @@ def test_markdown_summary_puts_strict_and_guarded_first() -> None:
             "mean_dense_progress": 0.50,
             "whitecircle_clean_rate": 0.80,
             "latency_pass_rate": 1.0,
+            "no_tool_turns": 1,
+            "total_assistant_turns": 50,
         },
         "best_of_k_dev_wc": {
             "unseen_strict_sr": 0.35,
@@ -98,7 +103,40 @@ def test_markdown_summary_puts_strict_and_guarded_first() -> None:
             "mean_dense_progress": 0.60,
             "whitecircle_clean_rate": 1.0,
             "latency_pass_rate": 1.0,
+            "no_tool_turns": 0,
+            "total_assistant_turns": 20,
         },
     }
     md = format_summary_markdown(summary)
     assert "| Mode | Unseen Strict SR | Unseen Guarded SR |" in md
+    assert "`<NO_TOOL>` Turns" in md
+    assert "1/50" in md
+    assert EVAL_DEV_SEED_BASE >= 500_000
+    assert EVAL_HIDDEN_SEED_BASE >= 600_000
+
+
+def test_count_no_tool_turns_and_common_dev_override() -> None:
+    ep = {
+        "task_name": "narrow_shelf_extract_place",
+        "policy_code": "def step(obs):\n    return obs['q'] + obs['objects']['target_cube']['pos'][0]*0\n",
+        "messages": [
+            {"role": "user", "content": "solve"},
+            {"role": "assistant", "content": "thinking", "tool_calls": [{"id": "c1", "function": {"name": "inspect_task", "arguments": "{}"}}]},
+            {"role": "assistant", "content": "oops no tool"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "submit", "arguments": "{}"}}]},
+        ],
+        "dev_reports": [{"success_rate": 0.0, "latency": {"passed": True}, "force_summary": {"all_worlds_within_bounds": True}}],
+    }
+    no_tool, total = count_no_tool_turns(ep)
+    assert (no_tool, total) == (1, 3)
+
+    common_rep = {
+        "success_rate": 0.75,
+        "latency": {"passed": True, "mean_ms": 0.2},
+        "force_summary": {"all_worlds_within_bounds": True},
+        "per_world_metrics": [{"passed": True, "failure_reason": None}],
+    }
+    sel = compute_dev_selection_metrics(ep, use_whitecircle_api=False, common_dev_report=common_rep)
+    assert sel["used_common_dev_worlds"] is True
+    assert sel["dev_last_sr"] == 0.75
+    assert sel["dev_guarded_sr"] == 0.75

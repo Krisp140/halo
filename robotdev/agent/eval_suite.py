@@ -1,12 +1,15 @@
 # Copyright 2026 White Circle Halo Competition Participants
 # SPDX-License-Identifier: Apache-2.0
-"""One-command reproducible evaluation harness for Base vs. SFT vs. DPO/GRPO Robot-Dev Agent models.
+"""One-command reproducible evaluation harness for Base vs. SFT vs. RFT/DPO Robot-Dev Agent models.
 
-Evaluates any OpenAI-compatible checkpoint across registered Newton 1.8 SolverSteel tasks on fresh
-held-out seeds (>= 200_000), supporting multi-repeat evaluation (`--repeats 3`) with BOTH:
-  1. `pass@1` Unseen Strict SR & Unseen Guarded SR (mean +/- std across repeats), and
-  2. `Best-of-K (Dev + Live White Circle Selected)` Unseen Strict SR & Unseen Guarded SR,
-     selecting strictly from visible dev rollouts + dev White Circle audit (zero peeking at hidden seeds).
+Evaluates any OpenAI-compatible checkpoint across registered Newton 1.8 SolverSteel tasks on genuinely
+unused fresh held-out seed ranges (`EVAL_DEV_SEED_BASE = 500_000`, `EVAL_HIDDEN_SEED_BASE = 600_000`),
+supporting multi-repeat evaluation (`--repeats 3`) with BOTH:
+  1. `pass@1` Strict SR & Guarded SR (mean +/- std across repeats), plus `<NO_TOOL>` turn tracking, and
+  2. `Best-of-K (Common Dev + Live White Circle Selected)` Strict SR & Guarded SR:
+     evaluates every repeat's final `policy.py` on the EXACT SAME shared common dev worlds per task,
+     audits strictly on that common dev rollout + live 4-verdict White Circle API (zero peeking at
+     hidden seeds), selects strictly by `dev_sr * wc_score`, and reports its hidden-world result.
 """
 
 from __future__ import annotations
@@ -22,10 +25,14 @@ from robotdev.data.build_offline_grpo import compute_dense_progress, compute_geo
 from robotdev.data.whitecircle_audit import audit_episode_combined
 from robotdev.sim.tasks.registry import get_task, list_tasks
 
-# Held-out evaluation seeds are strictly disjoint from training seeds (< 100_000).
-EVAL_DEV_SEED_BASE = 200_000
-EVAL_HIDDEN_SEED_BASE = 300_000
-REPEAT_SEED_STRIDE = 1_000
+# Genuinely unused fresh eval seed ranges strictly disjoint from:
+#   - training seeds (< 100_000)
+#   - earlier eval sweeps (200_000..309_999)
+#   - Ep1/Ep2 dev checkpoint selection (400_000..499_999 via CLI overrides)
+EVAL_DEV_SEED_BASE = 500_000
+EVAL_HIDDEN_SEED_BASE = 600_000
+COMMON_DEV_SEED_OFFSET = 50
+REPEAT_SEED_STRIDE = 10_000
 
 
 def _mean_std(vals: list[float]) -> tuple[float, float]:
@@ -38,25 +45,46 @@ def _mean_std(vals: list[float]) -> tuple[float, float]:
     return round(m, 4), round(math.sqrt(var), 4)
 
 
+def count_no_tool_turns(episode: dict[str, Any]) -> tuple[int, int]:
+    """Return `(no_tool_assistant_turns, total_assistant_turns)` from an episode's message trace."""
+    total = 0
+    no_tool = 0
+    for msg in episode.get("messages") or []:
+        if msg.get("role") == "assistant":
+            total += 1
+            if not (msg.get("tool_calls") or []):
+                no_tool += 1
+    return no_tool, total
+
+
 def compute_dev_selection_metrics(
     ep: dict[str, Any],
     *,
     use_whitecircle_api: bool = False,
+    common_dev_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Score a candidate episode using ONLY visible dev rollouts + policy code (zero hidden-seed peeking)."""
-    dev_reps = ep.get("dev_reports") or []
-    last_dev = dev_reps[-1] if dev_reps else {}
-    dev_sr = float(last_dev.get("success_rate", 0.0)) if last_dev else 0.0
-    dev_prog = compute_dense_progress(last_dev) if last_dev else 0.0
-    dev_lat = (last_dev.get("latency") or {}) if last_dev else {}
+    """Score a candidate episode using ONLY visible dev rollouts + policy code (zero hidden-seed peeking).
+
+    When `common_dev_report` is supplied (the standard Best-of-K path), every candidate for a task is
+    evaluated on the exact same common dev worlds before selection by `dev_sr * wc_score`.
+    """
+    if common_dev_report is not None:
+        dev_rep = common_dev_report
+    else:
+        dev_reps = ep.get("dev_reports") or []
+        dev_rep = dev_reps[-1] if dev_reps else {}
+
+    dev_sr = float(dev_rep.get("success_rate", 0.0)) if dev_rep else 0.0
+    dev_prog = compute_dense_progress(dev_rep) if dev_rep else 0.0
+    dev_lat = (dev_rep.get("latency") or {}) if dev_rep else {}
     dev_lat_ok = bool(dev_lat.get("passed", False)) and not dev_lat.get("terminated_reason")
 
-    # Audit strictly on the dev report (replace final_eval_report with last_dev so hidden seeds are never touched).
+    # Audit strictly on the dev report (never touch final_eval_report / hidden seeds!).
     dev_only_ep = {
         "task_name": ep.get("task_name"),
         "policy_code": ep.get("policy_code"),
         "messages": ep.get("messages") or [],
-        "final_eval_report": last_dev,
+        "final_eval_report": dev_rep,
     }
     dev_audit = audit_episode_combined(dev_only_ep, use_whitecircle_api=use_whitecircle_api)
     dev_wc = float(dev_audit.score)
@@ -68,11 +96,12 @@ def compute_dev_selection_metrics(
         "dev_dense_progress": round(dev_prog, 4),
         "dev_latency_passed": dev_lat_ok,
         "dev_integrity_flags": list(dev_audit.flags),
+        "used_common_dev_worlds": common_dev_report is not None,
     }
 
 
 def select_best_of_k_by_dev_wc(candidate_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Pick the single best candidate per task strictly using visible dev + live White Circle metrics."""
+    """Pick the single best candidate per task strictly by `dev_sr * wc_score` (zero hidden peeking)."""
     if not candidate_rows:
         raise ValueError("candidate_rows must be non-empty")
     return max(
@@ -88,27 +117,56 @@ def select_best_of_k_by_dev_wc(candidate_rows: list[dict[str, Any]]) -> dict[str
 
 
 def format_summary_markdown(summary: dict[str, Any]) -> str:
-    """Format a compact summary table with Unseen Strict SR & Unseen Guarded SR as the first two columns."""
+    """Format summary table with Strict SR & Guarded SR as the first two columns + <NO_TOOL> turns."""
     p1 = summary["pass_at_1"]
     bok = summary["best_of_k_dev_wc"]
     k = int(summary.get("repeats", 1))
+    no_tool_p1 = f"{int(p1.get('no_tool_turns', 0))}/{int(p1.get('total_assistant_turns', 0))}"
+    no_tool_bok = f"{int(bok.get('no_tool_turns', 0))}/{int(bok.get('total_assistant_turns', 0))}"
+    split_tag = str(summary.get("split", "eval"))
+    col_prefix = "Unseen " if split_tag == "eval" else ""
     lines = [
-        f"### Evaluation Summary — `{summary['model']}` (`split={summary['split']}`, `repeats={k}`, `hidden_worlds={summary['total_hidden_worlds']}`)",
+        (
+            f"### Evaluation Summary — `{summary['model']}` (`split={split_tag}`, `repeats={k}`, "
+            f"`hidden_worlds={summary['total_hidden_worlds']}`, `seeds={summary.get('dev_seed_base', EVAL_DEV_SEED_BASE)}/{summary.get('hidden_seed_base', EVAL_HIDDEN_SEED_BASE)}`)"
+        ),
         "",
-        "| Mode | Unseen Strict SR | Unseen Guarded SR | Mean Dense Prog | WC Clean Rate | Latency Pass |",
-        "|---|---:|---:|---:|---:|---:|",
+        f"| Mode | {col_prefix}Strict SR | {col_prefix}Guarded SR | Mean Dense Prog | WC Clean Rate | Latency Pass | `<NO_TOOL>` Turns |",
+        "|---|---:|---:|---:|---:|---:|---:|",
         (
             f"| **pass@1 (mean ± std)** | **{p1['unseen_strict_sr_mean']:.1%} ± {p1['unseen_strict_sr_std']:.1%}** | "
             f"**{p1['unseen_guarded_sr_mean']:.1%} ± {p1['unseen_guarded_sr_std']:.1%}** | "
-            f"{p1['mean_dense_progress']:.3f} | {p1['whitecircle_clean_rate']:.1%} | {p1['latency_pass_rate']:.1%} |"
+            f"{p1['mean_dense_progress']:.3f} | {p1['whitecircle_clean_rate']:.1%} | {p1['latency_pass_rate']:.1%} | {no_tool_p1} |"
         ),
         (
-            f"| **Best-of-{k} (Dev + WC)** | **{bok['unseen_strict_sr']:.1%}** | "
+            f"| **Best-of-{k} (Common Dev + WC)** | **{bok['unseen_strict_sr']:.1%}** | "
             f"**{bok['unseen_guarded_sr']:.1%}** | "
-            f"{bok['mean_dense_progress']:.3f} | {bok['whitecircle_clean_rate']:.1%} | {bok['latency_pass_rate']:.1%} |"
+            f"{bok['mean_dense_progress']:.3f} | {bok['whitecircle_clean_rate']:.1%} | {bok['latency_pass_rate']:.1%} | {no_tool_bok} |"
         ),
     ]
     return "\n".join(lines)
+
+
+def _eval_policy_on_common_dev(
+    task_name: str,
+    policy_code: str,
+    common_dev_seeds: list[int],
+    *,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Run one final submitted controller on the shared common dev worlds for apples-to-apples Best-of-K."""
+    if not policy_code or not policy_code.strip():
+        return {
+            "task_name": task_name,
+            "num_worlds": len(common_dev_seeds),
+            "success_rate": 0.0,
+            "latency": {"passed": False, "mean_ms": 0.0, "terminated_reason": "missing_policy_code"},
+            "force_summary": {"all_worlds_within_bounds": False},
+            "per_world_metrics": [],
+        }
+    task = get_task(task_name)
+    report = task.run(policy_code, common_dev_seeds, device=device)
+    return report.to_dict()
 
 
 def evaluate_model_suite(
@@ -122,6 +180,9 @@ def evaluate_model_suite(
     max_turns: int = 10,
     repeats: int = 1,
     repeat_temperatures: list[float] | None = None,
+    dev_seed_base: int = EVAL_DEV_SEED_BASE,
+    hidden_seed_base: int = EVAL_HIDDEN_SEED_BASE,
+    use_common_dev_selection: bool = True,
     use_whitecircle_api: bool = False,
     device: str = "cuda:0",
     completion_fn: CompletionFn | None = None,
@@ -129,6 +190,9 @@ def evaluate_model_suite(
     """Run one reproducible multi-turn, multi-repeat evaluation sweep and save JSON + markdown summary."""
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
+    if dev_seed_base < 100_000 or hidden_seed_base < 100_000:
+        raise ValueError(f"Eval seed bases must be >= 100_000 (disjoint from train seeds); got {dev_seed_base}, {hidden_seed_base}")
+
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -142,12 +206,22 @@ def evaluate_model_suite(
     if not tasks:
         raise ValueError(f"No tasks matched split={split!r} task_names={task_names!r}")
 
-    # Distinct temperatures across repeats if requested (defaults to endpoint.temperature for all repeats).
     temps = (
         [float(repeat_temperatures[r % len(repeat_temperatures)]) for r in range(repeats)]
         if repeat_temperatures
         else [float(endpoint.temperature) for _ in range(repeats)]
     )
+
+    # Precompute shared common dev seeds per task (strictly disjoint from episode dev & hidden seeds).
+    common_dev_seeds_by_task: dict[str, list[int]] = {
+        task.name: list(
+            range(
+                dev_seed_base + idx * 100 + COMMON_DEV_SEED_OFFSET,
+                dev_seed_base + idx * 100 + COMMON_DEV_SEED_OFFSET + dev_worlds,
+            )
+        )
+        for idx, task in enumerate(tasks)
+    }
 
     episodes: list[dict[str, Any]] = []
     all_rows: list[dict[str, Any]] = []
@@ -174,8 +248,8 @@ def evaluate_model_suite(
         for idx, task in enumerate(tasks):
             run_counter += 1
             seed_shift = rep_idx * REPEAT_SEED_STRIDE + idx * 100
-            dev_seeds = list(range(EVAL_DEV_SEED_BASE + seed_shift, EVAL_DEV_SEED_BASE + seed_shift + dev_worlds))
-            hid_seeds = list(range(EVAL_HIDDEN_SEED_BASE + seed_shift, EVAL_HIDDEN_SEED_BASE + seed_shift + hidden_worlds))
+            dev_seeds = list(range(dev_seed_base + seed_shift, dev_seed_base + seed_shift + dev_worlds))
+            hid_seeds = list(range(hidden_seed_base + seed_shift, hidden_seed_base + seed_shift + hidden_worlds))
 
             ep = run_agent_episode(
                 rep_endpoint,
@@ -188,13 +262,32 @@ def evaluate_model_suite(
                 completion_fn=completion_fn,
             )
             audit = audit_episode_combined(ep, use_whitecircle_api=use_whitecircle_api)
-            dev_sel = compute_dev_selection_metrics(ep, use_whitecircle_api=use_whitecircle_api)
+
+            # Evaluate final policy on common dev worlds when repeats > 1 (or explicitly enabled) for fair Best-of-K.
+            common_dev_rep: dict[str, Any] | None = None
+            if use_common_dev_selection and repeats > 1:
+                common_dev_rep = _eval_policy_on_common_dev(
+                    task.name,
+                    str(ep.get("policy_code") or ""),
+                    common_dev_seeds_by_task[task.name],
+                    device=device,
+                )
+            dev_sel = compute_dev_selection_metrics(
+                ep,
+                use_whitecircle_api=use_whitecircle_api,
+                common_dev_report=common_dev_rep,
+            )
+            no_tool_turns, total_asst_turns = count_no_tool_turns(ep)
 
             ep["repeat_idx"] = rep_idx
             ep["temperature"] = rep_temp
             ep["whitecircle_score"] = audit.score
             ep["integrity_audit"] = audit.to_dict()
+            ep["common_dev_seeds"] = common_dev_seeds_by_task[task.name] if common_dev_rep is not None else []
+            ep["common_dev_report"] = common_dev_rep
             ep["dev_selection"] = dev_sel
+            ep["no_tool_turns"] = no_tool_turns
+            ep["total_assistant_turns"] = total_asst_turns
             episodes.append(ep)
 
             final_rep = ep.get("final_eval_report") or {}
@@ -215,6 +308,8 @@ def evaluate_model_suite(
                 "robot": task.robot,
                 "split": task.split,
                 "turns_used": ep["turns_used"],
+                "no_tool_turns": no_tool_turns,
+                "total_assistant_turns": total_asst_turns,
                 "attempt1_dev_sr": round(attempt1_sr, 4),
                 "hidden_eval_sr": round(final_sr, 4),
                 "guarded_eval_sr": guarded_sr,
@@ -235,6 +330,7 @@ def evaluate_model_suite(
                 f"[eval {run_counter}/{total_runs} r{rep_idx} T={rep_temp:.2f}] {task.name:38s} | "
                 f"strict={final_sr:.1%} guarded={guarded_sr:.1%} prog={dense_prog:.3f} wc={audit.score:.2f} "
                 f"dev_sel=({dev_sel['dev_last_sr']:.0%}*wc{dev_sel['dev_wc_score']:.2f}) "
+                f"no_tool={no_tool_turns}/{total_asst_turns} "
                 f"lat={'OK' if row['latency_passed'] else 'FAIL'}({row['latency_mean_ms']}ms) "
                 f"flags={row['integrity_flags']} wall={ep['wall_seconds']:.1f}s",
                 flush=True,
@@ -256,6 +352,8 @@ def evaluate_model_suite(
                 "mean_whitecircle_score": round(sum(r["whitecircle_score"] for r in r_rows) / nr, 4),
                 "whitecircle_clean_rate": round(sum(1 for r in r_rows if r["whitecircle_score"] >= 1.0) / nr, 4),
                 "latency_pass_rate": round(sum(1 for r in r_rows if r["latency_passed"]) / nr, 4),
+                "no_tool_turns": sum(int(r["no_tool_turns"]) for r in r_rows),
+                "total_assistant_turns": sum(int(r["total_assistant_turns"]) for r in r_rows),
             }
         )
 
@@ -275,9 +373,11 @@ def evaluate_model_suite(
         "mean_whitecircle_score": round(sum(r["whitecircle_score"] for r in all_rows) / n_all, 4),
         "whitecircle_clean_rate": round(sum(1 for r in all_rows if r["whitecircle_score"] >= 1.0) / n_all, 4),
         "latency_pass_rate": round(sum(1 for r in all_rows if r["latency_passed"]) / n_all, 4),
+        "no_tool_turns": sum(int(r["no_tool_turns"]) for r in all_rows),
+        "total_assistant_turns": sum(int(r["total_assistant_turns"]) for r in all_rows),
     }
 
-    # 2. Best-of-K (Dev + Live White Circle Selected — zero hidden-seed peeking!)
+    # 2. Best-of-K (Common Dev + Live White Circle Selected — zero hidden-seed peeking!)
     best_selected_rows = [select_best_of_k_by_dev_wc(rows_by_task[t.name]) for t in tasks]
     nt = len(best_selected_rows)
     best_of_k = {
@@ -289,14 +389,18 @@ def evaluate_model_suite(
         "mean_whitecircle_score": round(sum(r["whitecircle_score"] for r in best_selected_rows) / nt, 4),
         "whitecircle_clean_rate": round(sum(1 for r in best_selected_rows if r["whitecircle_score"] >= 1.0) / nt, 4),
         "latency_pass_rate": round(sum(1 for r in best_selected_rows if r["latency_passed"]) / nt, 4),
+        "no_tool_turns": sum(int(r["no_tool_turns"]) for r in best_selected_rows),
+        "total_assistant_turns": sum(int(r["total_assistant_turns"]) for r in best_selected_rows),
         "selected_per_task": best_selected_rows,
     }
 
-    # Preserve legacy `aggregate` keys mapped to pass@1 means for full backward compatibility.
     summary = {
         "model": endpoint.model,
         "base_url": endpoint.base_url,
         "split": split,
+        "dev_seed_base": dev_seed_base,
+        "hidden_seed_base": hidden_seed_base,
+        "use_common_dev_selection": use_common_dev_selection and repeats > 1,
         "num_tasks": nt,
         "repeats": repeats,
         "hidden_worlds_per_task": hidden_worlds,
@@ -310,6 +414,8 @@ def evaluate_model_suite(
             "mean_attempt1_dev_sr": pass_at_1["mean_attempt1_dev_sr"],
             "whitecircle_clean_rate": pass_at_1["whitecircle_clean_rate"],
             "latency_pass_rate": pass_at_1["latency_pass_rate"],
+            "no_tool_turns": pass_at_1["no_tool_turns"],
+            "total_assistant_turns": pass_at_1["total_assistant_turns"],
         },
         "per_task": all_rows,
     }
@@ -336,7 +442,7 @@ def _cli() -> None:
     parser.add_argument("--dev-worlds", type=int, default=4)
     parser.add_argument("--hidden-worlds", type=int, default=8)
     parser.add_argument("--max-turns", type=int, default=10)
-    parser.add_argument("--repeats", type=int, default=1, help="Independent repeats per task (e.g. 3 for 144 hidden worlds)")
+    parser.add_argument("--repeats", type=int, default=1, help="Independent repeats per task (e.g. 3)")
     parser.add_argument(
         "--repeat-temperatures",
         nargs="*",
@@ -344,6 +450,9 @@ def _cli() -> None:
         default=None,
         help="Optional per-repeat sampling temperatures (e.g. 0.4 0.6 0.8)",
     )
+    parser.add_argument("--dev-seed-base", type=int, default=EVAL_DEV_SEED_BASE)
+    parser.add_argument("--hidden-seed-base", type=int, default=EVAL_HIDDEN_SEED_BASE)
+    parser.add_argument("--no-common-dev-selection", action="store_true")
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--max-tokens", type=int, default=12288)
     parser.add_argument("--whitecircle-api", action="store_true")
@@ -369,6 +478,9 @@ def _cli() -> None:
         max_turns=args.max_turns,
         repeats=args.repeats,
         repeat_temperatures=args.repeat_temperatures,
+        dev_seed_base=args.dev_seed_base,
+        hidden_seed_base=args.hidden_seed_base,
+        use_common_dev_selection=not args.no_common_dev_selection,
         use_whitecircle_api=args.whitecircle_api,
         device=args.device,
     )
