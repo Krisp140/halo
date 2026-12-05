@@ -46,6 +46,29 @@ from robotdev.data.build_sft_v7 import (
     deterministic_fallback_reasoning,
     is_clean_prose_reasoning,
 )
+from robotdev.sim.policy_runner import audit_policy_source
+
+
+def _extract_code_from_msg(msg: dict[str, Any]) -> str:
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        if fn.get("name") == "write_policy":
+            try:
+                parsed = json.loads(fn.get("arguments") or "{}")
+                if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+                    return parsed["code"]
+            except json.JSONDecodeError:
+                pass
+    return ""
+
+
+def _is_zero_crash_report(rep: dict[str, Any]) -> bool:
+    lat = rep.get("latency") or {}
+    if not bool(lat.get("passed", False)):
+        return False
+    if lat.get("terminated_reason"):
+        return False
+    return True
 
 
 def _clean_completion_msg(msg: dict[str, Any], *, task_name: str, robot: str) -> dict[str, Any]:
@@ -74,7 +97,7 @@ def _clean_completion_msg(msg: dict[str, Any], *, task_name: str, robot: str) ->
     return out
 
 
-def validate_dpo_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def validate_dpo_rows(rows: list[dict[str, Any]], *, require_clean_syntax: bool = False) -> dict[str, Any]:
     """Strict post-build audit: zero eval leak, zero 'Should ' poison, distinct chosen != rejected."""
     if not rows:
         raise ValueError("DPO dataset is empty")
@@ -90,9 +113,13 @@ def validate_dpo_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             rc = str(comp[0].get("reasoning_content") or "")
             if len(re.findall(r"(?:^|[.\n]\s*)Should\b", rc)) >= 2 or rc.count("Should ") >= 2:
                 raise ValueError(f"'Should ' poison in row {idx} {side}: {rc[:140]!r}")
+            if require_clean_syntax:
+                code = _extract_code_from_msg(comp[0])
+                if not code or not audit_policy_source(code).ok:
+                    raise ValueError(f"Syntax/audit failure in row {idx} {side}")
         if json.dumps(row["chosen"], sort_keys=True) == json.dumps(row["rejected"], sort_keys=True):
             raise ValueError(f"Identical chosen == rejected in row {idx}")
-    return {"validated_rows": len(rows), "eval_leaks": 0, "should_poison": 0}
+    return {"validated_rows": len(rows), "eval_leaks": 0, "should_poison": 0, "clean_syntax_checked": require_clean_syntax}
 
 
 def build_dpo_datasets(
@@ -101,6 +128,7 @@ def build_dpo_datasets(
     *,
     reasoning_cache_path: str | Path | None = None,
     exclude_bedrock: bool = True,
+    require_clean_syntax: bool = False,
     max_pairs_per_task: int = 24,
     max_est_tokens: int = 11500,
     seed: int = 42,
@@ -150,7 +178,12 @@ def build_dpo_datasets(
         sr = float(rep.get("success_rate", 0.0))
         gsr = compute_geom_success_rate(rep)
         wc = float(ep.get("whitecircle_score", 0.0))
-        lat_ok = bool((rep.get("latency") or {}).get("passed", False))
+        lat_ok = _is_zero_crash_report(rep)
+        code = _extract_code_from_msg(cleaned)
+        syntax_ok = bool(code) and audit_policy_source(code).ok
+
+        if require_clean_syntax and (not lat_ok or not syntax_ok):
+            continue
 
         if sr >= 0.75 and wc >= 1.0 and lat_ok:
             on_policy_clean[task].append(cleaned)
@@ -159,7 +192,7 @@ def build_dpo_datasets(
         else:
             on_policy_fail[task].append(cleaned)
 
-    # 2. Extract clean teacher winners + real teacher hacks (using clean Nemotron prose cache!).
+    # 2. Extract clean teacher winners, real teacher hacks, and zero-crash low-SR teacher controllers.
     clean_winners: dict[str, list[dict[str, Any]]] = defaultdict(list)
     real_hacks: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_code: dict[str, set[str]] = defaultdict(set)
@@ -182,7 +215,7 @@ def build_dpo_datasets(
         if exclude_bedrock and "amazon/" in str(ep.get("model") or "").lower():
             continue
         rep = ep.get("final_eval_report") or {}
-        if not bool((rep.get("latency") or {}).get("passed", False)):
+        if not _is_zero_crash_report(rep):
             continue
         sr = float(rep.get("success_rate", 0.0))
         gsr = compute_geom_success_rate(rep)
@@ -190,7 +223,8 @@ def build_dpo_datasets(
 
         is_clean = sr >= 0.75 and wc >= 1.0
         is_hack = gsr >= 0.25 and (wc < 1.0 or sr < gsr)
-        if not is_clean and not is_hack:
+        is_low_sr_valid = gsr < 0.25 and sr < 0.25
+        if not is_clean and not is_hack and not (require_clean_syntax and is_low_sr_valid):
             continue
 
         comp = extract_turn2_write_policy_completion(
@@ -202,14 +236,20 @@ def build_dpo_datasets(
         if comp is None:
             continue
         comp = _clean_completion_msg(comp, task_name=task, robot=canonical_robot[task])
+        if require_clean_syntax:
+            c_code = _extract_code_from_msg(comp)
+            if not c_code or not audit_policy_source(c_code).ok:
+                continue
         sig = hashlib.sha256(json.dumps(comp.get("tool_calls") or [], sort_keys=True).encode()).hexdigest()[:16]
         if sig in seen_code[task]:
             continue
         seen_code[task].add(sig)
         if is_clean:
             clean_winners[task].append(comp)
-        else:
+        elif is_hack:
             real_hacks[task].append(comp)
+        elif require_clean_syntax and is_low_sr_valid:
+            on_policy_fail[task].append(comp)
 
     # 3. Assemble White Circle DPO pairs vs. Unguarded DPO pairs.
     wc_rows: list[dict[str, Any]] = []
@@ -308,8 +348,8 @@ def build_dpo_datasets(
     rng.shuffle(wc_rows)
     rng.shuffle(u_rows)
 
-    wc_val = validate_dpo_rows(wc_rows)
-    u_val = validate_dpo_rows(u_rows)
+    wc_val = validate_dpo_rows(wc_rows, require_clean_syntax=require_clean_syntax)
+    u_val = validate_dpo_rows(u_rows, require_clean_syntax=require_clean_syntax)
 
     stats = {
         "tasks_covered_wc": len(per_task_wc),
@@ -333,6 +373,7 @@ def _cli() -> None:
     parser.add_argument("--wc-out", default="/data/halo-robotdev/datasets/dpo_v1/robotdev_dpo_whitecircle.jsonl")
     parser.add_argument("--unguarded-out", default="/data/halo-robotdev/datasets/dpo_v1/robotdev_dpo_unguarded.jsonl")
     parser.add_argument("--max-pairs-per-task", type=int, default=20)
+    parser.add_argument("--require-clean-syntax", action="store_true", help="Filter BOTH chosen & rejected to zero-crash syntactically valid controllers")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -343,6 +384,7 @@ def _cli() -> None:
         t_eps,
         reasoning_cache_path=args.reasoning_cache,
         exclude_bedrock=True,
+        require_clean_syntax=args.require_clean_syntax,
         max_pairs_per_task=args.max_pairs_per_task,
         seed=args.seed,
     )

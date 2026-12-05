@@ -1,0 +1,68 @@
+# Robot-Dev Agent — Clean-Syntax Gentle `[sigmoid, sft]` DPO on NVIDIA Nemotron 3.5 Lightning (EP=8 on Modal H200:8)
+# Anchored strictly on `SFT v7b Ep3 (checkpoint-60)` with BOTH chosen & rejected guaranteed syntactically valid & zero-crash.
+# Gentle regularization: 1 epoch only, lr=2.0e-07, beta=0.1, Frozen Mamba-2, precompute_ref_log_probs=true.
+
+# --- Model (locked SFT v7b Ep3 anchor) ---
+model_name_or_path: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft-v7b/checkpoint-60
+moe_balancing: bias_update
+
+# --- Parallelism (EP=8: 16 experts/rank, DP=8) ---
+expert_parallel_size: 8
+
+# --- Freeze all 23 Mamba-2 recurrent layers; train Attention + 29.4B routed MoE experts ---
+use_peft: false
+freeze_layers_patterns:
+  - "*.mixer.in_proj*"
+  - "*.mixer.out_proj*"
+  - "*.mixer.conv1d*"
+  - "*.mixer.A_log"
+  - "*.mixer.D"
+  - "*.mixer.dt_bias"
+
+# --- Dataset (override via CLI for White Circle vs. Unguarded ablation) ---
+dataset: /mnt/halo/datasets/robotdev_dpo_clean_whitecircle.jsonl
+tools_field: tools
+test_size: 0.05
+
+# --- DPO Hyperparameters (gentle 1-epoch SFT-anchored DPO) ---
+beta: 0.1
+loss_type:
+  - sigmoid
+  - sft
+loss_weights:
+  - 1.0
+  - 0.5
+precompute_ref_log_probs: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 2
+gradient_checkpointing: true
+learning_rate: 2.0e-07
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 2
+
+# --- Sequence Lengths ---
+max_length: 12288
+
+# --- Output ---
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-dpo-clean-whitecircle
+save_strategy: epoch
+eval_strategy: epoch
+save_total_limit: 1
+save_only_model: true
+
+# --- Logging & Eval Generation ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+generate_eval_examples: false
+
+# --- Data ---
+dataloader_num_workers: 2
+
+# --- Tokens ---
+pad_token: <unk>
