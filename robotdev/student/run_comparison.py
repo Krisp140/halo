@@ -104,8 +104,9 @@ def _cli() -> None:
     parser.add_argument("--train-seeds", type=int, default=24)
     parser.add_argument("--dagger-seeds", type=int, default=12)
     parser.add_argument("--eval-seeds", type=int, default=16)
-    parser.add_argument("--bc-epochs", type=int, default=35)
-    parser.add_argument("--dagger-epochs", type=int, default=20)
+    parser.add_argument("--bc-epochs", type=int, default=45)
+    parser.add_argument("--dagger-epochs", type=int, default=25)
+    parser.add_argument("--exec-steps", type=int, default=2)
     parser.add_argument("--render-eval-seed", type=int, default=1000)
     args = parser.parse_args()
 
@@ -157,6 +158,7 @@ def _cli() -> None:
             num_eval_seeds=args.eval_seeds,
             bc_epochs=args.bc_epochs,
             dagger_epochs=args.dagger_epochs,
+            exec_steps=args.exec_steps,
             render_eval_seed=args.render_eval_seed,
         )
         res["selection_meta"] = sel_meta

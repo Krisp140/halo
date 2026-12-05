@@ -1,0 +1,18 @@
+# Pinned evaluation & Stage B distillation dependencies for Robot-Dev Agent (Newton 1.8 SolverSteel)
+# Tested on x86_64 Linux, Python 3.12, NVIDIA RTX 5090 (CUDA 12.8 / Driver 580) & H200
+httpx>=0.28.0
+imageio==2.38.2
+imageio-ffmpeg==0.8.2
+modal==1.7.0
+newton==1.8.0
+numpy==2.5.5
+openai>=1.60.0
+pillow==13.0.0
+pydantic==2.14.4
+pytest==9.2.0
+pyyaml==6.0.4
+scipy==1.18.1
+warp-lang==1.20.0
+# Optional Stage B visuomotor student distillation (install with cu128 wheel index on Blackwell/Hopper):
+# torch==2.11.0+cu128
+# torchvision==0.26.0+cu128
