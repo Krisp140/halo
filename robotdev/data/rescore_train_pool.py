@@ -20,8 +20,11 @@ from typing import Any
 from robotdev.data.build_offline_grpo import compute_geom_success_rate
 from robotdev.data.whitecircle_audit import EXPECTED_WHITECIRCLE_POLICIES, audit_episode_combined
 from robotdev.sim.tasks.registry import TASK_REGISTRY
+from robotdev.tray_ball.scenarios import TRAY_BALL_REGISTRY
 
-TRAIN_TASK_NAMES: frozenset[str] = frozenset(k for k, v in TASK_REGISTRY.items() if v.split == "train")
+TRAIN_TASK_NAMES: frozenset[str] = frozenset(k for k, v in TASK_REGISTRY.items() if v.split == "train") | frozenset(
+    k for k, v in TRAY_BALL_REGISTRY.items() if v.split == "train"
+)
 MAX_TRAIN_SEED_EXCLUSIVE: int = 100_000
 
 

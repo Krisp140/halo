@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from robotdev.agent.rollout_driver import CompletionFn, EndpointConfig, run_agent_episode
+from robotdev.agent.tools import resolve_task, resolve_tasks
 from robotdev.data.build_offline_grpo import (
     build_turn_expanded_offline_grpo_rows,
     filter_sft_episodes,
@@ -24,7 +25,6 @@ from robotdev.data.build_offline_grpo import (
     write_jsonl,
 )
 from robotdev.data.whitecircle_audit import audit_episode_combined
-from robotdev.sim.tasks.registry import get_task, list_tasks
 
 # Strict seed-range separation: training dev/hidden-verify seeds stay below 100_000;
 # competition held-out eval harness uses seeds >= 200_000.
@@ -54,6 +54,7 @@ def generate_sft_trajectories(
     endpoint: EndpointConfig,
     *,
     out_dir: str | Path,
+    domain: str = "legacy",
     task_names: list[str] | None = None,
     episodes_per_task: int = 4,
     dev_worlds: int = 4,
@@ -76,13 +77,13 @@ def generate_sft_trajectories(
     summary_path = out / "generation_summary.json"
 
     if task_names:
-        tasks = [get_task(n) for n in task_names]
+        tasks = [resolve_task(n) for n in task_names]
         # Hard guard: never generate training trajectories on held-out eval task families.
         eval_leaks = [t.name for t in tasks if t.split != "train"]
         if eval_leaks:
             raise ValueError(f"Refusing to generate SFT data on non-train task(s): {eval_leaks}")
     else:
-        tasks = list_tasks(split="train")
+        tasks = resolve_tasks(domain=domain, split="train")
 
     existing_ids = _load_existing_ids(raw_path)
     model_slug = endpoint.model.split("/")[-1].replace(":", "_")
@@ -199,6 +200,7 @@ def _cli() -> None:
     parser.add_argument("--base-url", default=None, help="Optional custom OpenAI-compatible base URL")
     parser.add_argument("--api-key-env", default=None, help="Optional env var name holding API token")
     parser.add_argument("--out-dir", default="/data/halo-robotdev/datasets/sft_v1")
+    parser.add_argument("--domain", choices=["tray_ball", "legacy"], default="legacy")
     parser.add_argument("--tasks", nargs="*", default=None, help="Specific train task names (defaults to all train tasks)")
     parser.add_argument("--episodes-per-task", type=int, default=4)
     parser.add_argument("--dev-worlds", type=int, default=4)
@@ -232,6 +234,7 @@ def _cli() -> None:
     summary = generate_sft_trajectories(
         endpoint,
         out_dir=args.out_dir,
+        domain=args.domain,
         task_names=args.tasks or None,
         episodes_per_task=args.episodes_per_task,
         dev_worlds=args.dev_worlds,

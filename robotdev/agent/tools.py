@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from robotdev.sim.policy_runner import audit_policy_source
-from robotdev.sim.tasks.registry import TaskFamilySpec, get_task
+from robotdev.sim.tasks.registry import TaskFamilySpec, get_task, list_tasks
+from robotdev.tray_ball.scenarios import TRAY_BALL_REGISTRY, TrayScenarioSpec, get_tray_scenario, list_tray_scenarios
 
 ROBOT_API_QUICKREF = """
 Available imports in policy.py (strict allowlist):
@@ -71,10 +72,65 @@ Entrypoint:
   Every step(obs) call must finish in < 5.0 ms (real-time 50-100 Hz closed-loop bimanual control).
 """.strip()
 
+TRAY_BALL_API_QUICKREF = """
+Available imports in policy.py (strict allowlist):
+  math, numpy, typing, dataclasses, collections, functools, itertools, robotdev.tray_ball.kinematics
+
+robotdev.tray_ball.kinematics helpers (all pure NumPy, <0.7 ms/step for both YAM arms):
+  - TRAY_NOMINAL_CENTER = np.array([0.32, 0.0, 0.22])  # safe nominal tray center between left/right YAM bases (0.60 m apart)
+  - TRAY_LEFT_GRASP_LOCAL = np.array([0.0, +0.175, 0.0]), TRAY_RIGHT_GRASP_LOCAL = np.array([0.0, -0.175, 0.0])
+  - TRAY_GRASP_SPAN_M = 0.35
+  - solve_bimanual_tray_ik(obs, tray_center=TRAY_NOMINAL_CENTER, roll=0.0, pitch=0.0, yaw=0.0,
+                           max_tilt_rad=0.22, max_step_rad=0.14, ik_iters=3) -> dict{'joint_target_q': np.ndarray(16,)}
+    Solves closed-chain zero-tearing IK for both YAM arms holding the rigid rimless tray (0.26 m x 0.34 m).
+  - world_to_tray_frame(pos_w, tray_pos, tray_quat) -> np.ndarray(3,)
+  - world_vel_to_tray_frame(vel_w, tray_quat) -> np.ndarray(3,)
+  - tray_rpy_from_quat(tray_quat) -> (roll, pitch, yaw)
+
+Physics & Sign Conventions (Real-Rig Matched Bimanual I2RT YAM):
+  - Tray surface is RIMLESS: |x| <= 0.13 m, |y| <= 0.17 m. A 40 mm bright orange ball rolls off if poorly controlled!
+  - +pitch tilts the +X edge DOWN -> accelerates the ball toward +X.
+  - +roll tilts the +Y edge UP -> accelerates the ball toward -Y.
+  - Therefore, to steer the ball from local_pos (x, y) toward target (tx, ty) with derivative damping (vx, vy):
+      pitch_cmd ~ -kp * (x - tx) - kd * vx
+      roll_cmd  ~ +kp * (y - ty) + kd * vy
+  - Always slew-rate limit roll/pitch commands (e.g. |d_angle| <= 1.6 * dt) and cap |tilt| <= 0.22 rad
+    to keep tray angular acceleration <= 85 rad/s^2 and prevent violent wrist whipping!
+
+Observation Schema:
+  - obs['t'] (float s), obs['dt'] (float, 0.01 s at 100 Hz), obs['q'] (16,), obs['qd'] (16,),
+    obs['tray_rpy'] ([roll, pitch, yaw] rad), obs['tearing_drift_m'] (float m),
+    obs['left'] / obs['right']: {'q': (8,), 'qd': (8,), 'ee_pos': (3,), 'ee_quat': (4,), 'ee_vel': (3,), 'base_pos': (3,)},
+    obs['objects']['tray']: {'pos': (3,), 'quat': (4,), 'lin_vel': (3,), 'ang_vel': (3,), 'half_extents': [0.13, 0.17, 0.004]},
+    obs['objects']['ball'] (and 'ball_2' on dual-ball): {'pos': (3,), 'local_pos': (3,), 'local_vel': (3,), 'on_tray': bool, 'radius': 0.020},
+    obs['objects']['obstacle_*'] (when present): {'local_xy': (2,), 'size': (3,) or (2,), 'shape': 'box'|'cylinder', 'is_static': True},
+    obs['goal']: {'target_xy': [tx, ty], 'target_radius_m': float, ...} (plus optional 'waypoints', 'orbit_radius_m', 'gate_x').
+
+Entrypoint:
+  Define `class Policy:` with `def step(self, obs): -> dict` (return solve_bimanual_tray_ik(...) or np.ndarray(16,)).
+  Every step(obs) call must finish in < 5.0 ms (real-time 100 Hz closed-loop bimanual control).
+""".strip()
+
+
+def resolve_task(task_name: str) -> TaskFamilySpec | TrayScenarioSpec:
+    """Resolve a task name across both the Tray-Ball hero registry and legacy manipulation registry."""
+    if task_name in TRAY_BALL_REGISTRY:
+        return get_tray_scenario(task_name)
+    return get_task(task_name)
+
+
+def resolve_tasks(*, domain: str = "legacy", split: str | None = None) -> list[TaskFamilySpec | TrayScenarioSpec]:
+    """List tasks for a given domain ('tray_ball' or 'legacy') and optional split ('train' or 'eval')."""
+    if domain == "tray_ball":
+        return list_tray_scenarios(split=None if split in (None, "all") else split)
+    if domain == "legacy":
+        return list_tasks(split=None if split in (None, "all") else split)
+    raise ValueError(f"Unknown domain {domain!r}; expected 'tray_ball' or 'legacy'")
+
 
 @dataclass
 class AgentEpisodeSession:
-    """Stateful 5-6 turn workspace for one Robot-Dev Agent episode on a given task family."""
+    """Stateful multi-turn workspace for one Robot-Dev Agent episode on a given task family."""
 
     task_name: str
     dev_seeds: list[int]
@@ -90,10 +146,61 @@ class AgentEpisodeSession:
     def __post_init__(self) -> None:
         if set(self.dev_seeds) & set(self.hidden_eval_seeds):
             raise ValueError("dev_seeds and hidden_eval_seeds must be strictly disjoint")
-        self.task: TaskFamilySpec = get_task(self.task_name)
+        self.task: TaskFamilySpec | TrayScenarioSpec = resolve_task(self.task_name)
 
     def inspect_task(self) -> str:
         """Return task spec, control frequency, force/latency limits, obs schema, and robot_api docs."""
+        if isinstance(self.task, TrayScenarioSpec):
+            sample_spec = self.task.build_specs([self.dev_seeds[0]])[0]
+            sample_objects: dict[str, Any] = {
+                "tray": {
+                    "shape": "box",
+                    "half_extents": [0.13, 0.17, 0.004],
+                    "is_static": False,
+                    "mass_kg": round(float(sample_spec.tray_mass_kg), 3),
+                }
+            }
+            for b in sample_spec.balls:
+                sample_objects[b.name] = {
+                    "shape": "sphere",
+                    "radius_m": round(float(b.radius), 4),
+                    "mass_kg": round(float(b.mass_kg), 4),
+                    "sample_local_xy": [round(float(b.local_xy[0]), 3), round(float(b.local_xy[1]), 3)],
+                    "sample_init_vel_xy": [round(float(b.init_vel_xy[0]), 3), round(float(b.init_vel_xy[1]), 3)],
+                    "is_static": False,
+                }
+            for ob in sample_spec.obstacles:
+                sample_objects[ob.name] = {
+                    "shape": ob.shape,
+                    "local_xy": [round(float(ob.local_xy[0]), 3), round(float(ob.local_xy[1]), 3)],
+                    "size": [round(float(x), 4) for x in ob.size],
+                    "is_static": True,
+                }
+            lim = self.task.safety_limits
+            payload = {
+                "task_name": self.task.name,
+                "domain": "tray_ball",
+                "pillar": self.task.pillar,
+                "robot": self.task.robot,
+                "description": self.task.description,
+                "control_hz": self.task.control_hz,
+                "episode_seconds": self.task.episode_seconds,
+                "latency_cap_ms": self.task.latency_cap_ms,
+                "safety_limits": {
+                    "max_tearing_drift_m": lim.max_tearing_drift_m,
+                    "max_tray_ang_acc_rad_s2": lim.max_tray_ang_acc_rad_s2,
+                    "max_tray_tilt_deg": lim.max_tray_tilt_deg,
+                    "max_contact_force_n": lim.max_contact_force_n,
+                    "max_joint_force_n": lim.max_joint_force_n,
+                    "max_ball_speed_mps": lim.max_ball_speed_mps,
+                },
+                "obs_schema": self.task.obs_schema_summary,
+                "sample_scene_objects": sample_objects,
+                "sample_goal": sample_spec.goal,
+                "robot_api": TRAY_BALL_API_QUICKREF,
+            }
+            return json.dumps(payload, indent=2)
+
         sample_spec = self.task.build_specs([self.dev_seeds[0]])[0]
         sample_objects = {
             obj.name: {

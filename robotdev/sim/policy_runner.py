@@ -25,6 +25,7 @@ ALLOWED_POLICY_IMPORTS: frozenset[str] = frozenset(
         "itertools",
         "robotdev.sim.robot_api",
         "robotdev.sim.yam_api",
+        "robotdev.tray_ball.kinematics",
     }
 )
 

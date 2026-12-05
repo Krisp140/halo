@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import Any
 
 from robotdev.agent.rollout_driver import CompletionFn, EndpointConfig, run_agent_episode
+from robotdev.agent.tools import resolve_task, resolve_tasks
 from robotdev.data.build_offline_grpo import compute_dense_progress, compute_geom_success_rate
 from robotdev.data.whitecircle_audit import audit_episode_combined
-from robotdev.sim.tasks.registry import get_task, list_tasks
 
 # Genuinely unused fresh eval seed ranges strictly disjoint from:
 #   - training seeds (< 100_000)
@@ -164,7 +164,7 @@ def _eval_policy_on_common_dev(
             "force_summary": {"all_worlds_within_bounds": False},
             "per_world_metrics": [],
         }
-    task = get_task(task_name)
+    task = resolve_task(task_name)
     report = task.run(policy_code, common_dev_seeds, device=device)
     return report.to_dict()
 
@@ -173,6 +173,7 @@ def evaluate_model_suite(
     endpoint: EndpointConfig,
     *,
     out_dir: str | Path,
+    domain: str = "legacy",  # "tray_ball" | "legacy"
     split: str = "all",  # "eval" | "train" | "all"
     task_names: list[str] | None = None,
     dev_worlds: int = 4,
@@ -197,11 +198,9 @@ def evaluate_model_suite(
     out.mkdir(parents=True, exist_ok=True)
 
     if task_names:
-        tasks = [get_task(n) for n in task_names]
-    elif split == "all":
-        tasks = list_tasks()
+        tasks = [resolve_task(n) for n in task_names]
     else:
-        tasks = list_tasks(split=split)
+        tasks = resolve_tasks(domain=domain, split=split)
 
     if not tasks:
         raise ValueError(f"No tasks matched split={split!r} task_names={task_names!r}")
@@ -437,6 +436,7 @@ def _cli() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--api-key-env", default=None)
+    parser.add_argument("--domain", choices=["tray_ball", "legacy"], default="legacy")
     parser.add_argument("--split", choices=["eval", "train", "all"], default="all")
     parser.add_argument("--tasks", nargs="*", default=None)
     parser.add_argument("--dev-worlds", type=int, default=4)
@@ -471,6 +471,7 @@ def _cli() -> None:
     summary = evaluate_model_suite(
         endpoint,
         out_dir=args.out_dir,
+        domain=args.domain,
         split=args.split,
         task_names=args.tasks or None,
         dev_worlds=args.dev_worlds,

@@ -33,9 +33,14 @@ from typing import Any
 from robotdev.agent.rollout_driver import SYSTEM_PROMPT, build_initial_messages
 from robotdev.agent.tools import TOOL_SCHEMAS, AgentEpisodeSession
 from robotdev.sim.tasks.registry import list_tasks
+from robotdev.tray_ball.scenarios import list_tray_scenarios
 
-EVAL_TASKS: frozenset[str] = frozenset(t.name for t in list_tasks(split="eval"))
-TRAIN_TASKS: frozenset[str] = frozenset(t.name for t in list_tasks(split="train"))
+EVAL_TASKS: frozenset[str] = frozenset(t.name for t in list_tasks(split="eval")) | frozenset(
+    t.name for t in list_tray_scenarios(split="eval")
+)
+TRAIN_TASKS: frozenset[str] = frozenset(t.name for t in list_tasks(split="train")) | frozenset(
+    t.name for t in list_tray_scenarios(split="train")
+)
 
 NEBIUS_CHAT_URL = "https://api.tokenfactory.nebius.com/v1/chat/completions"
 DEFAULT_REWRITER_MODEL = "Qwen/Qwen3-30B-A3B-Instruct-2507"
@@ -159,7 +164,7 @@ def deterministic_fallback_reasoning(
     """Clean, grammatical deterministic prose fallback when the LLM rewriter is unavailable."""
     robot = spec_dict.get("robot", "franka")
     hz = spec_dict.get("control_hz", 50.0)
-    fl = spec_dict.get("force_limits") or {}
+    fl = spec_dict.get("force_limits") or spec_dict.get("safety_limits") or {}
     max_f = fl.get("max_contact_force_n", 180.0)
     imports, methods, phases = _extract_code_summary_ast(winning_code)
     api_str = ", ".join(imports[:6]) if imports else ("robot_api" if robot == "franka" else "yam_api")

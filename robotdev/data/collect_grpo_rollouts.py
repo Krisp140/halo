@@ -25,6 +25,7 @@ from robotdev.agent.rollout_driver import (
     build_inspect_task_prefix,
     run_agent_episode,
 )
+from robotdev.agent.tools import resolve_task, resolve_tasks
 from robotdev.data.build_offline_grpo import (
     build_turn_expanded_offline_grpo_rows,
     canonicalize_message_tool_call_ids,
@@ -34,7 +35,6 @@ from robotdev.data.build_offline_grpo import (
 )
 from robotdev.data.generate_sft import TRAIN_DEV_SEED_BASE, TRAIN_VERIFY_SEED_BASE, _load_existing_ids
 from robotdev.data.whitecircle_audit import audit_episode_combined
-from robotdev.sim.tasks.registry import get_task, list_tasks
 
 
 def extract_failed_rollout_branch_point(episode: dict[str, Any]) -> dict[str, Any] | None:
@@ -96,6 +96,7 @@ def collect_branched_grpo_rollouts(
     endpoint: EndpointConfig,
     *,
     out_dir: str | Path,
+    domain: str = "legacy",
     task_names: list[str] | None = None,
     group_size: int = 6,
     seed_batches_per_task: int = 1,
@@ -121,12 +122,12 @@ def collect_branched_grpo_rollouts(
     summary_path = out / "grpo_collection_summary.json"
 
     if task_names:
-        tasks = [get_task(n) for n in task_names]
+        tasks = [resolve_task(n) for n in task_names]
         eval_leaks = [t.name for t in tasks if t.split != "train"]
         if eval_leaks:
             raise ValueError(f"Refusing to collect GRPO rollouts on non-train task(s): {eval_leaks}")
     else:
-        tasks = list_tasks(split="train")
+        tasks = resolve_tasks(domain=domain, split="train")
 
     existing_ids = _load_existing_ids(raw_path)
     model_slug = endpoint.model.split("/")[-1].replace(":", "_")
@@ -299,6 +300,7 @@ def _cli() -> None:
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--api-key-env", default=None)
     parser.add_argument("--out-dir", required=True, help="Output directory outside git repo")
+    parser.add_argument("--domain", choices=["tray_ball", "legacy"], default="legacy")
     parser.add_argument("--tasks", nargs="*", default=None, help="Train task subset (default: all 12 train tasks)")
     parser.add_argument("--group-size", type=int, default=6, help="Completions sampled per shared prefix (G=4..8)")
     parser.add_argument("--seed-batches-per-task", type=int, default=1)
@@ -325,6 +327,7 @@ def _cli() -> None:
     summary = collect_branched_grpo_rollouts(
         endpoint,
         out_dir=args.out_dir,
+        domain=args.domain,
         task_names=args.tasks,
         group_size=args.group_size,
         seed_batches_per_task=args.seed_batches_per_task,

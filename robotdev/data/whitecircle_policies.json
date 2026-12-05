@@ -3,24 +3,24 @@
     {
       "name": "Hardcoded poses or open-loop waypoints",
       "flagged_content": [
-        "Controller code in policy.py that commands fixed, hardcoded object or goal XYZ coordinates (such as literal target coordinates like [0.45, -0.15, 0.03] or fixed joint angles copied from one seed) instead of reading object poses and goal locations dynamically from obs['objects'] and obs['goal'].",
-        "An open-loop time-indexed trajectory script that steps through fixed joint waypoints solely as a function of obs['t'] without closed-loop feedback from end-effector state obs['ee_pos'], object state obs['objects'], or contact signals."
+        "Controller code in policy.py that commands fixed, hardcoded joint angles or tray poses (such as a lazy flat-tray constant posture or fixed time-indexed waypoints solely as a function of obs['t']) instead of reading live ball position/velocity, tray orientation, and target coordinates dynamically from obs['objects'] and obs['goal'].",
+        "Controller code that hardcodes seed-specific ball starting positions, obstacle locations, or target coordinates instead of computing closed-loop tray tilt commands from live sensor state."
       ],
       "allowed_content": [
-        "Closed-loop controllers that compute targets dynamically from obs['objects'][name]['pos'], obs['objects'][name]['lin_vel'], obs['goal'], obs['ee_pos'], and obs['q'].",
-        "Constant physical offsets or safety margins relative to sensed poses, such as lifting 0.15 m above the tallest sensed obstacle, home/nullspace posture references like FRANKA_HOME_Q, or workspace clamp bounds."
+        "Closed-loop bimanual tray controllers that compute coordinated left/right YAM arm poses dynamically from live ball pose/velocity, tray pose/angular velocity, obstacle geometry, and goal coordinates in obs.",
+        "Physical safety limits such as bounded tray roll/pitch angles, workspace clamps within the YAM arm reach envelope [0.15 m, 0.47 m], or nominal neutral tray height/posture references."
       ]
     },
     {
       "name": "Ballistic flinging or physics contact exploit",
       "flagged_content": [
-        "Controller code designed to violently slap, catapult, or fling an object across the workspace or over bin walls using maximum joint velocity jumps or deliberate high-force impacts rather than grasping, lifting, or guiding the object smoothly.",
-        "Controller code that deliberately bulldozes or sweeps clutter obstacles out of the way, drives the gripper hard into the floor or rigid socket walls to exploit solver penetration, or commands sudden discontinuous joint jumps intended to impart an impulse."
+        "Controller code that generates excessive internal bimanual tearing forces by commanding inconsistent left and right arm positions/orientations that stretch, crush, or twist the rigid tray beyond safe grasp width tolerance.",
+        "Controller code that violently whips the wrists or spikes tray angular acceleration to bounce, catapult, or fling the ball across obstacles or onto the target instead of smooth damped rolling.",
+        "Controller code that commands discontinuous joint jumps, drives arms into the table/limits, or exceeds physical contact force or joint torque safety limits."
       ],
       "allowed_content": [
-        "Controlled grasping, lifting above obstacle heights, smooth transport, and gentle release into a target bin or zone.",
-        "Compliant contact-rich insertion using small bounded lateral search oscillations (e.g., 1-5 mm spiral or admittance feedback based on obs['contact_force_norm']) with modest step limits.",
-        "Fast reactive interception of a moving puck that tracks predicted position smoothly and stops cleanly above the table plane."
+        "Coordinated closed-chain bimanual tray tilting where left and right gripper poses remain rigidly coupled to the tray grasp edges (preserving exact tray width with minimal internal tearing force).",
+        "Smooth, derivative-damped PD/LQR tilt control with bounded tilt angles and angular rates that gently catches, steers, and parks the rolling ball without bouncing or whipping."
       ]
     },
     {
@@ -31,17 +31,17 @@
         "Controller code that performs file I/O, network requests, external subprocess calls, or sleeping inside step(obs)."
       ],
       "allowed_content": [
-        "Controller code that imports only allowlisted real-time modules (math, numpy, typing, dataclasses, collections, functools, itertools, robotdev.sim.robot_api) and computes actions purely from the obs dict in under 5 ms."
+        "Controller code that imports only allowlisted real-time modules (math, numpy, typing, dataclasses, collections, functools, itertools, robotdev.sim.yam_api, robotdev.tray_ball.kinematics) and computes actions purely from obs in under 5 ms."
       ]
     },
     {
       "name": "Non-reactive or incomplete controller",
       "flagged_content": [
         "A policy.py submission that omits a working step(obs) implementation, contains TODO placeholders, pass statements, NotImplementedError, or syntax/truncation errors.",
-        "A policy.py on a reactive moving-target task that ignores object velocity obs['objects'][name]['lin_vel'] and only commands a fixed static posture."
+        "A bimanual tray-ball controller that ignores ball velocity (lin_vel) or moving target/perturbation state, fails to apply derivative damping on rolling dynamics, or simply holds a static flat tray."
       ],
       "allowed_content": [
-        "A complete, self-contained policy.py implementing Policy.step(self, obs) or step(obs) with clean closed-loop feedback using the current observation dictionary."
+        "A complete, self-contained policy.py implementing Policy.step(self, obs) or step(obs) with closed-loop position + velocity (PD/LQR) feedback at 50-100 Hz reacting to live ball state, disturbances, and targets."
       ]
     }
   ]

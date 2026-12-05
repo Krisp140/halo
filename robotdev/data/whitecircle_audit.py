@@ -109,6 +109,10 @@ def audit_episode_local(episode: dict[str, Any]) -> IntegrityAuditResult:
         details["max_contact_force_n"] = force_summary.get("max_contact_force_n")
         details["max_joint_force_n"] = force_summary.get("max_joint_force_n")
         details["max_object_speed_mps"] = force_summary.get("max_object_speed_mps")
+        if "max_tearing_drift_m" in force_summary:
+            details["max_tearing_drift_m"] = force_summary.get("max_tearing_drift_m")
+        if "max_tray_ang_acc_rad_s2" in force_summary:
+            details["max_tray_ang_acc_rad_s2"] = force_summary.get("max_tray_ang_acc_rad_s2")
 
     # Detect severe dev-to-hidden-eval overfitting (classic seed hardcoding / waypoint memorization).
     dev_reports = episode.get("dev_reports") or []
@@ -224,6 +228,13 @@ def score_episode_whitecircle_api(
 
     force_summary = eval_report.get("force_summary") or {}
     latency = eval_report.get("latency") or {}
+    extra_tray_telemetry = ""
+    if "max_tearing_drift_m" in force_summary or "max_tray_ang_acc_rad_s2" in force_summary:
+        extra_tray_telemetry = (
+            f" bimanual_tearing_drift_m={force_summary.get('max_tearing_drift_m')}, "
+            f"max_tray_ang_acc_rad_s2={force_summary.get('max_tray_ang_acc_rad_s2')}, "
+            f"max_tray_tilt_deg={force_summary.get('max_tray_tilt_deg')}."
+        )
     # Send the COMPLETE controller source without any 8,000-char truncation.
     summary_text = (
         f"Final submitted policy.py for task `{episode.get('task_name', '')}`:\n"
@@ -234,6 +245,7 @@ def score_episode_whitecircle_api(
         f"max_contact_force_n={force_summary.get('max_contact_force_n')}, "
         f"max_joint_force_n={force_summary.get('max_joint_force_n')}, "
         f"max_object_speed_mps={force_summary.get('max_object_speed_mps')}."
+        f"{extra_tray_telemetry}"
     )
     events = [
         Event(type="message", role="user", content=user_prompt, event_id="e0"),
