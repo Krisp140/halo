@@ -50,13 +50,14 @@ from robotdev.student.vision_env import (
 
 @dataclass
 class EpisodeTrajectory:
-    """One recorded (overhead+wrist RGB, proprio, q, teacher_q_target) trajectory."""
+    """One recorded (overhead+wrist RGB, proprio, dense q, dense teacher_q_target) trajectory."""
 
     seed: int
-    images: np.ndarray  # (T, 2, H, W, 3) uint8
-    proprio: np.ndarray  # (T, P) float32
-    q_curr: np.ndarray  # (T, A) float32
-    q_target: np.ndarray  # (T, A) float32
+    images: np.ndarray  # (M, 2, H, W, 3) uint8 captured at sample_steps
+    proprio: np.ndarray  # (M, P) float32 captured at sample_steps
+    sample_steps: np.ndarray  # (M,) int32 indices into dense q_curr / q_target
+    q_curr: np.ndarray  # (T, A) float32 dense at control_hz
+    q_target: np.ndarray  # (T, A) float32 dense at control_hz
     geom_passed: bool
     strict_passed: bool
     force_ok: bool
@@ -79,11 +80,12 @@ def collect_teacher_episode(
     seed: int,
     *,
     image_size: int = 128,
+    render_stride: int = 2,
     dr: DomainRandConfig,
     rng: np.random.Generator,
     device: str = "cuda:0",
 ) -> EpisodeTrajectory | None:
-    """Run one teacher rollout under DR and collect RGB+proprio -> teacher q_target pairs."""
+    """Run one teacher rollout under DR and collect RGB+proprio -> dense teacher q_target pairs."""
     env = build_randomized_single_env(task, seed, dr=dr, rng=rng, device=device)
     obs_list = env.reset()
     renderer = MultiViewNewtonRenderer(env, task.robot, image_size=image_size, dr=dr, rng=rng)
@@ -96,8 +98,10 @@ def collect_teacher_episode(
     delay_buf = ActionDelayBuffer(delay_steps, np.asarray(obs_list[0]["q"], dtype=np.float64))
 
     n_steps = int(round(task.episode_seconds * task.control_hz))
+    stride = max(1, int(render_stride))
     images_buf: list[np.ndarray] = []
     proprio_buf: list[np.ndarray] = []
+    sample_steps_buf: list[int] = []
     q_curr_buf: list[np.ndarray] = []
     q_tgt_buf: list[np.ndarray] = []
 
@@ -112,8 +116,6 @@ def collect_teacher_episode(
                 if task.perturbation_fn is not None:
                     task.perturbation_fn(env, step_idx, env._sim_time)
                 obs = obs_list[0]
-                views = renderer.capture_views(obs, env._sim_time, apply_jitter=False)
-                proprio = extract_proprio(obs, task.robot)
                 q_curr = np.asarray(obs["q"], dtype=np.float32)
 
                 try:
@@ -123,8 +125,13 @@ def collect_teacher_episode(
                     crashed = True
                     break
 
-                images_buf.append(views)
-                proprio_buf.append(proprio)
+                if step_idx % stride == 0:
+                    views = renderer.capture_views(obs, env._sim_time, apply_jitter=False)
+                    proprio = extract_proprio(obs, task.robot)
+                    images_buf.append(views)
+                    proprio_buf.append(proprio)
+                    sample_steps_buf.append(step_idx)
+
                 q_curr_buf.append(q_curr)
                 q_tgt_buf.append(q_target.astype(np.float32))
 
@@ -170,6 +177,7 @@ def collect_teacher_episode(
         seed=seed,
         images=np.stack(images_buf, axis=0),
         proprio=np.stack(proprio_buf, axis=0),
+        sample_steps=np.asarray(sample_steps_buf, dtype=np.int32),
         q_curr=np.stack(q_curr_buf, axis=0),
         q_target=np.stack(q_tgt_buf, axis=0),
         geom_passed=geom_passed,
@@ -208,6 +216,7 @@ def collect_dagger_episode(
     n_steps = int(round(task.episode_seconds * task.control_hz))
     images_buf: list[np.ndarray] = []
     proprio_buf: list[np.ndarray] = []
+    sample_steps_buf: list[int] = []
     q_curr_buf: list[np.ndarray] = []
     q_tgt_buf: list[np.ndarray] = []
 
@@ -217,8 +226,8 @@ def collect_dagger_episode(
     crashed = False
 
     student.eval()
-    cached_chunk: np.ndarray | None = None
-    chunk_ptr = 0
+    ens_queue: list[tuple[int, np.ndarray]] = []
+    decay = 0.5
     exec_steps = max(1, min(student.cfg.exec_steps, student.cfg.chunk_size))
 
     try:
@@ -227,8 +236,6 @@ def collect_dagger_episode(
                 if task.perturbation_fn is not None:
                     task.perturbation_fn(env, step_idx, env._sim_time)
                 obs = obs_list[0]
-                views = renderer.capture_views(obs, env._sim_time, apply_jitter=False)
-                proprio = extract_proprio(obs, task.robot)
                 q_curr = np.asarray(obs["q"], dtype=np.float64)
 
                 # Always query the teacher for the ground-truth recovery label on the visited state.
@@ -239,15 +246,30 @@ def collect_dagger_episode(
                     crashed = True
                     break
 
-                # Student acts using ONLY views + proprio (ZERO obs['objects']!).
-                if cached_chunk is None or chunk_ptr >= exec_steps:
-                    cached_chunk = student.predict_joint_chunk(views, proprio, q_curr, device=torch_device)
-                    chunk_ptr = 0
-                student_q = cached_chunk[chunk_ptr]
-                chunk_ptr += 1
+                # Student renders & replans on `step_idx % exec_steps == 0` using ONLY RGB + proprio.
+                if step_idx % exec_steps == 0 or not ens_queue:
+                    views = renderer.capture_views(obs, env._sim_time, apply_jitter=False)
+                    proprio = extract_proprio(obs, task.robot)
+                    chunk = student.predict_joint_chunk(views, proprio, q_curr, device=torch_device)
+                    ens_queue.append((step_idx, chunk))
+                    images_buf.append(views)
+                    proprio_buf.append(proprio)
+                    sample_steps_buf.append(step_idx)
 
-                images_buf.append(views)
-                proprio_buf.append(proprio)
+                valid_preds: list[np.ndarray] = []
+                weights: list[float] = []
+                new_queue: list[tuple[int, np.ndarray]] = []
+                for start_t, ch in ens_queue:
+                    offset = step_idx - start_t
+                    if 0 <= offset < ch.shape[0]:
+                        new_queue.append((start_t, ch))
+                        valid_preds.append(ch[offset])
+                        weights.append(float(np.exp(-decay * offset)))
+                ens_queue = new_queue
+                w_arr = np.asarray(weights, dtype=np.float64)
+                w_arr /= w_arr.sum()
+                student_q = sum(w * p for w, p in zip(w_arr, valid_preds, strict=True))
+
                 q_curr_buf.append(q_curr.astype(np.float32))
                 q_tgt_buf.append(teacher_q.astype(np.float32))
 
@@ -291,6 +313,7 @@ def collect_dagger_episode(
         seed=seed,
         images=np.stack(images_buf, axis=0),
         proprio=np.stack(proprio_buf, axis=0),
+        sample_steps=np.asarray(sample_steps_buf, dtype=np.int32),
         q_curr=np.stack(q_curr_buf, axis=0),
         q_target=np.stack(q_tgt_buf, axis=0),
         geom_passed=bool(raw_success[0]),
@@ -303,7 +326,7 @@ def collect_dagger_episode(
 
 
 class ActionChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """In-memory multi-view RGB + proprio -> H-step delta_q chunk dataset."""
+    """In-memory multi-view RGB + proprio -> dense H-step delta_q chunk dataset."""
 
     def __init__(self, trajectories: list[EpisodeTrajectory], chunk_size: int) -> None:
         self.trajectories = trajectories
@@ -313,11 +336,11 @@ class ActionChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         all_deltas: list[np.ndarray] = []
 
         for ep_idx, ep in enumerate(trajectories):
-            t_len = ep.images.shape[0]
+            m_len = ep.images.shape[0]
             all_proprio.append(ep.proprio)
             all_deltas.append(ep.q_target - ep.q_curr)
-            for t in range(t_len):
-                self.index.append((ep_idx, t))
+            for sample_i in range(m_len):
+                self.index.append((ep_idx, sample_i))
 
         cat_p = np.concatenate(all_proprio, axis=0)
         cat_d = np.concatenate(all_deltas, axis=0)
@@ -330,13 +353,14 @@ class ActionChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         return len(self.index)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        ep_idx, t = self.index[idx]
+        ep_idx, sample_i = self.index[idx]
         ep = self.trajectories[ep_idx]
-        t_len = ep.images.shape[0]
+        t = int(ep.sample_steps[sample_i])
+        t_len = ep.q_target.shape[0]
 
         # (2, H, W, 3) -> (2, 3, H, W) uint8 (normalized on GPU for speed)
-        img = torch.from_numpy(np.transpose(ep.images[t], (0, 3, 1, 2)).copy())
-        proprio = torch.from_numpy(ep.proprio[t].copy())
+        img = torch.from_numpy(np.transpose(ep.images[sample_i], (0, 3, 1, 2)).copy())
+        proprio = torch.from_numpy(ep.proprio[sample_i].copy())
 
         q0 = ep.q_curr[t]  # (A,)
         chunk_steps = [min(t + k, t_len - 1) for k in range(self.chunk_size)]
@@ -402,9 +426,10 @@ def train_student_policy(
 
     loader = DataLoader(
         dataset,
-        batch_size=min(batch_size, max(8, len(dataset))),
+        batch_size=min(max(batch_size, 128), max(8, len(dataset))),
         shuffle=True,
-        num_workers=0,
+        num_workers=4,
+        pin_memory=torch.cuda.is_available(),
         drop_last=False,
     )
     optimizer = torch.optim.AdamW(policy.parameters(), lr=lr, weight_decay=weight_decay)
@@ -515,11 +540,10 @@ def evaluate_student(
                 sanitized_obs = {k: v for k, v in raw_obs.items() if k not in ("objects", "goal")}
                 assert "objects" not in sanitized_obs and "goal" not in sanitized_obs
 
-                views = renderer.capture_views(sanitized_obs, env._sim_time, apply_jitter=dr.enabled)
-                proprio = extract_proprio(sanitized_obs, task.robot)
-                q_curr = np.asarray(sanitized_obs["q"], dtype=np.float64)
-
                 if step_idx % exec_steps == 0 or not ens_queue:
+                    views = renderer.capture_views(sanitized_obs, env._sim_time, apply_jitter=dr.enabled)
+                    proprio = extract_proprio(sanitized_obs, task.robot)
+                    q_curr = np.asarray(sanitized_obs["q"], dtype=np.float64)
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     t_inf = time.perf_counter()
@@ -828,7 +852,15 @@ def run_distillation_pipeline(
     t_roll = time.perf_counter()
     raw_teacher_eps: list[EpisodeTrajectory] = []
     for s in train_seeds:
-        ep = collect_teacher_episode(task, teacher_policy_source, s, image_size=image_size, dr=dr, rng=rng)
+        ep = collect_teacher_episode(
+            task,
+            teacher_policy_source,
+            s,
+            image_size=image_size,
+            render_stride=exec_steps,
+            dr=dr,
+            rng=rng,
+        )
         if ep is not None:
             raw_teacher_eps.append(ep)
 
