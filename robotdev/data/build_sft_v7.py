@@ -405,6 +405,8 @@ def build_sft_v7_dataset(
     min_success_rate: float = 0.75,
     min_whitecircle_score: float = 1.0,
     max_repairs_per_episode: int = 2,
+    include_depth2_repairs: bool = True,
+    max_est_tokens: int = 18500,
     protocol_inspect_per_task: int = 2,
     protocol_rollout_per_task: int = 6,
     protocol_submit_per_task: int = 3,
@@ -529,10 +531,38 @@ def build_sft_v7_dataset(
                     "winning_code": final_code,
                     "bad_code": fail["code"],
                     "failure_report_str": fail["rr_content"],
+                    "bad_code_prev": None,
+                    "failure_report_prev": None,
                 }
             )
             if rep_key not in cache:
                 rewrite_jobs.append(staged_items[-1])
+
+        # 2b. Depth-2 Masked-Prefix Repair row (v1_fail -> v2_fail -> TARGET: winning_code)
+        # Teaches the model to make a NEW diagnostic fix on Turn 6+ rather than repeating Turn 4.
+        if include_depth2_repairs and len(failed_attempts) >= 2:
+            f1 = failed_attempts[0]
+            f2 = failed_attempts[-1]
+            if f1["code"].strip() != f2["code"].strip():
+                rep2_key = hashlib.sha256(
+                    f"repair2|{t}|{f1['code']}|{f2['code']}|{f2['rr_content']}|{final_code}".encode("utf-8")
+                ).hexdigest()[:24]
+                staged_items.append(
+                    {
+                        "row_type": "repair_depth2",
+                        "task_name": t,
+                        "key": rep2_key,
+                        "spec_str": spec_str,
+                        "spec_dict": spec_dict,
+                        "winning_code": final_code,
+                        "bad_code": f2["code"],
+                        "failure_report_str": f2["rr_content"],
+                        "bad_code_prev": f1["code"],
+                        "failure_report_prev": f1["rr_content"],
+                    }
+                )
+                if rep2_key not in cache:
+                    rewrite_jobs.append(staged_items[-1])
 
     # Run LLM reasoning rewrites concurrently (cached)
     llm_ok = 0
@@ -637,6 +667,51 @@ def build_sft_v7_dataset(
                     call_id=f"call_wp_{idx}",
                 )
             ]
+        elif item["row_type"] == "repair_depth2":
+            msgs = base_msgs + [
+                _make_assistant_tool_msg(
+                    "write_policy",
+                    {"code": item["bad_code_prev"]},
+                    reasoning_content=f"Write an initial closed-loop controller for `{t}` based on the task specification.",
+                    call_id=f"call_wp_b1_{idx}",
+                ),
+                _make_tool_msg(
+                    "write_policy",
+                    _make_write_policy_ok(item["bad_code_prev"]),
+                    call_id=f"call_wp_b1_{idx}",
+                ),
+                _make_assistant_tool_msg(
+                    "run_rollouts",
+                    {"num_worlds": 4},
+                    reasoning_content="Run parallel Newton dev rollouts to test Attempt 1.",
+                    call_id=f"call_rr_b1_{idx}",
+                ),
+                _make_tool_msg("run_rollouts", item["failure_report_prev"], call_id=f"call_rr_b1_{idx}"),
+                _make_assistant_tool_msg(
+                    "write_policy",
+                    {"code": item["bad_code"]},
+                    reasoning_content=f"Update the `{t}` controller to address the Attempt 1 failure diagnostics.",
+                    call_id=f"call_wp_b2_{idx}",
+                ),
+                _make_tool_msg(
+                    "write_policy",
+                    _make_write_policy_ok(item["bad_code"]),
+                    call_id=f"call_wp_b2_{idx}",
+                ),
+                _make_assistant_tool_msg(
+                    "run_rollouts",
+                    {"num_worlds": 4},
+                    reasoning_content="Run parallel Newton dev rollouts to test Attempt 2.",
+                    call_id=f"call_rr_b2_{idx}",
+                ),
+                _make_tool_msg("run_rollouts", item["failure_report_str"], call_id=f"call_rr_b2_{idx}"),
+                _make_assistant_tool_msg(
+                    "write_policy",
+                    {"code": item["winning_code"]},
+                    reasoning_content=rc,
+                    call_id=f"call_wp_fix2_{idx}",
+                ),
+            ]
         else:
             msgs = base_msgs + [
                 _make_assistant_tool_msg(
@@ -665,7 +740,11 @@ def build_sft_v7_dataset(
                 ),
             ]
 
-        rows.append({"messages": msgs, "tools": TOOL_SCHEMAS})
+        row_obj = {"messages": msgs, "tools": TOOL_SCHEMAS}
+        if len(json.dumps(row_obj, ensure_ascii=True)) / 3.2 > max_est_tokens:
+            skipped["exceeds_max_est_tokens"] += 1
+            continue
+        rows.append(row_obj)
         row_type_counts[item["row_type"]] += 1
         task_row_counts[t] += 1
 
