@@ -76,11 +76,12 @@ def run_sft(
     dataset_path: str = "/mnt/halo/datasets/robotdev_sft_train.jsonl",
     config_path: str = "/workspace/robotdev/configs/nemotron_3.5_lightning_sft_lora.yaml",
     output_dir: str = "/mnt/halo/checkpoints/nemotron-3.5-lightning-robotdev-sft",
+    model_path: str | None = None,
     max_steps: int = -1,
     seed: int = 42,
     overwrite_output_dir: bool = False,
 ) -> int:
-    """Run Halo 1.3.0 EP8 LoRA SFT on Nemotron 3.5 Lightning (folds adapters on save)."""
+    """Run Halo 1.3.0 EP8 SFT / RFT on Nemotron 3.5 Lightning."""
     import subprocess
 
     volume.reload()
@@ -94,6 +95,8 @@ def run_sft(
         "report_to": "none",
         "overwrite_output_dir": overwrite_output_dir,
     }
+    if model_path:
+        updates["model_name_or_path"] = model_path
     if max_steps > 0:
         updates["max_steps"] = max_steps
         if max_steps <= 5:

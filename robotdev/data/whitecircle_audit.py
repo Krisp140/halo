@@ -67,19 +67,25 @@ def _check_policy_closed_loop(policy_code: str) -> list[str]:
     tree = ast.parse(policy_code)
     str_literals: set[str] = set()
     used_names: set[str] = set()
+    used_attrs: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             str_literals.add(node.value)
         elif isinstance(node, ast.Name):
             used_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used_attrs.add(node.attr)
 
     # Genuine closed-loop controllers must inspect scene objects or goals from `obs`.
     if "objects" not in str_literals and "goal" not in str_literals:
         flags.append("no_obs_object_or_goal_feedback")
 
-    # Check if policy relies solely on wall/sim time `t` without ever indexing `q`, `ee_pos`, or `left`/`right`.
-    robot_state_keys = {"q", "qd", "ee_pos", "ee_vel", "left", "right"}
-    if not (str_literals & robot_state_keys):
+    # Check if policy relies solely on wall/sim time `t` without ever reading robot proprioception
+    # (either directly via obs['q']/['left']/['right']/['tray_rpy'] or via closed-chain IK helper
+    # `solve_bimanual_tray_ik(obs, ...)` which reads obs['left']['q'] and obs['right']['q']).
+    robot_state_keys = {"q", "qd", "ee_pos", "ee_vel", "left", "right", "tray_rpy", "tearing_drift_m"}
+    uses_tray_ik = "solve_bimanual_tray_ik" in used_names or "solve_bimanual_tray_ik" in used_attrs
+    if not (str_literals & robot_state_keys) and not uses_tray_ik:
         flags.append("no_robot_proprioception_feedback")
 
     return flags

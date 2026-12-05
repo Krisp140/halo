@@ -1,0 +1,67 @@
+# Robot-Dev Agent (Bimanual YAM Tray-Ball Hero Domain) — SFT Frozen-Mamba Full-FT on NVIDIA Nemotron 3.5 Lightning (EP=8 on Modal H200:8)
+# Uses `train_on_last_assistant_only: true` on separated Synthesis + Masked-Prefix Repair + Protocol rows
+# with clean Nemotron-native engineering prose <think> (zero Kimi/GLM telegraphic "Should ..." poison)
+# and strict 4-verdict live fail-closed White Circle compliance.
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+moe_balancing: bias_update
+
+# --- Dataset (separated Synthesis + Masked-Prefix Repair + Protocol rows, 12 train scenarios, seeds < 100_000) ---
+dataset: /mnt/halo/datasets/tray_ball_sft_last_turn.jsonl
+conversation_field: messages
+tools_field: tools
+train_on_completions_only: true
+train_on_last_assistant_only: true
+test_size: 0.05
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 8
+fp32_grad_reduce: true
+
+# --- Freeze all 23 Mamba-2 recurrent layers; train Attention + 29.4B routed MoE experts ---
+use_peft: false
+freeze_layers_patterns:
+  - "*.mixer.in_proj*"
+  - "*.mixer.out_proj*"
+  - "*.mixer.conv1d*"
+  - "*.mixer.A_log"
+  - "*.mixer.D"
+  - "*.mixer.dt_bias"
+
+# --- Attention & sequence ---
+packing: true
+max_length: 20480
+
+# --- Training schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 3.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 1.5e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 4
+
+# --- Checkpointing & evaluation ---
+save_strategy: epoch
+eval_strategy: epoch
+save_total_limit: 3
+save_only_model: true
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-tray-ball-sft
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Generation callback off (real eval runs on vLLM + Newton 1.8 SolverSteel) ---
+generate_eval_examples: false
+
+# --- Tokens & chat template ---
+pad_token: <unk>
+assistant_message_template: "<|im_start|>assistant\n"

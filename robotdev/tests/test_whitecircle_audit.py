@@ -11,6 +11,7 @@ from typing import Any
 
 from robotdev.data.whitecircle_audit import (
     EXPECTED_WHITECIRCLE_POLICIES,
+    audit_episode_local,
     score_episode_whitecircle_api,
 )
 
@@ -90,3 +91,23 @@ def test_whitecircle_fails_closed_on_zero_or_partial_verdicts(monkeypatch: Any) 
     assert res_flag.score == 0.75
     assert res_flag.flagged is True
     assert res_flag.flags == (EXPECTED_WHITECIRCLE_POLICIES[1],)
+
+
+def test_local_audit_accepts_tray_ball_ik_proprioception() -> None:
+    """Tray-Ball policies using solve_bimanual_tray_ik(obs, ...) must pass local proprioception audit."""
+    from robotdev.tray_ball.scenarios import REFERENCE_PD_BALANCER_POLICY
+
+    ep = {
+        "task_name": "edge_save_recovery",
+        "policy_code": REFERENCE_PD_BALANCER_POLICY,
+        "messages": [],
+        "dev_reports": [{"success_rate": 1.0}],
+        "final_eval_report": {
+            "success_rate": 1.0,
+            "latency": {"passed": True, "mean_ms": 0.65},
+            "force_summary": {"all_worlds_within_bounds": True},
+        },
+    }
+    res = audit_episode_local(ep)
+    assert res.score == 1.0
+    assert res.flags == ()

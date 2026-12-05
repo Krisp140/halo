@@ -1,0 +1,65 @@
+# Robot-Dev Agent (Bimanual YAM Tray-Ball Hero Domain) — Matched RFT (Frozen-Mamba Full-FT, EP=8 on Modal H200:8)
+# Used identically for BOTH `rft_unguarded` and `rft_whitecircle` arms (exact same LR, epochs, packing, seed).
+
+# --- Model (overridden to locked Tray-Ball SFT checkpoint via --model_name_or_path) ---
+model_name_or_path: /mnt/halo/checkpoints/nemotron-3.5-lightning-tray-ball-sft
+moe_balancing: bias_update
+
+# --- Dataset (overridden per arm via --dataset_path in train_halo.py) ---
+dataset: /mnt/halo/datasets/tray_ball_rft_whitecircle_last_turn.jsonl
+conversation_field: messages
+tools_field: tools
+train_on_completions_only: true
+train_on_last_assistant_only: true
+test_size: 0.05
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 8
+fp32_grad_reduce: true
+
+# --- Freeze all 23 Mamba-2 recurrent layers; train Attention + 29.4B routed MoE experts ---
+use_peft: false
+freeze_layers_patterns:
+  - "*.mixer.in_proj*"
+  - "*.mixer.out_proj*"
+  - "*.mixer.conv1d*"
+  - "*.mixer.A_log"
+  - "*.mixer.D"
+  - "*.mixer.dt_bias"
+
+# --- Attention & sequence ---
+packing: true
+max_length: 20480
+
+# --- Training schedule (save BOTH Ep1 and Ep2!) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 2.0
+
+# --- Optimizer & LR schedule (gentle 2e-6 RFT continuation from Tray-Ball SFT) ---
+learning_rate: 2.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 2
+
+# --- Checkpointing & evaluation (keep BOTH Ep1 and Ep2!) ---
+save_strategy: epoch
+eval_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-tray-ball-rft-whitecircle
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Generation callback off (real eval runs on vLLM + Newton 1.8 SolverSteel) ---
+generate_eval_examples: false
+
+# --- Tokens & chat template ---
+pad_token: <unk>
+assistant_message_template: "<|im_start|>assistant\n"

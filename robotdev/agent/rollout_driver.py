@@ -190,9 +190,9 @@ def _normalize_tool_calls(raw_calls: list[dict[str, Any]], turn_idx: int) -> lis
 
 def build_initial_messages(task_name: str, *, max_turns: int = 10) -> list[dict[str, Any]]:
     """Build the canonical [system, user] opening messages for a Robot-Dev Agent episode."""
-    from robotdev.sim.tasks.registry import get_task
+    from robotdev.agent.tools import resolve_task
 
-    task = get_task(task_name)
+    task = resolve_task(task_name)
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
