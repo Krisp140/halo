@@ -261,7 +261,9 @@ class VisuomotorActionChunkPolicy(nn.Module):
         imgs = np.transpose(images_uint8, (0, 3, 1, 2)).astype(np.float32) * (1.0 / 255.0)
         img_t = torch.from_numpy(imgs).unsqueeze(0).to(device=device, non_blocking=True)
         prop_t = torch.from_numpy(proprio.astype(np.float32)).unsqueeze(0).to(device=device, non_blocking=True)
-        norm_delta = self.forward(img_t, prop_t)[0]  # (H, A)
+        use_amp = str(device).startswith("cuda") and torch.cuda.is_available()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            norm_delta = self.forward(img_t, prop_t)[0].float()  # (H, A)
         delta = (norm_delta * self.delta_std + self.delta_mean).cpu().numpy().astype(np.float64)
         lo, hi = joint_limits_for_robot(self.cfg.robot)
         return np.clip(current_q[None, :] + delta, lo[None, :], hi[None, :])

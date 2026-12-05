@@ -424,12 +424,13 @@ def train_student_policy(
             delta_chunk = delta_chunk.to(device=device, non_blocking=True)
 
             target_norm = (delta_chunk - policy.delta_mean.view(1, 1, -1)) / policy.delta_std.view(1, 1, -1)
-            pred_norm = policy(imgs, proprio)
-
-            # Weight earlier steps in the chunk slightly higher for crisp reactive tracking.
-            h = pred_norm.shape[1]
-            step_w = torch.linspace(1.25, 0.75, steps=h, device=device).view(1, h, 1)
-            loss = (F.smooth_l1_loss(pred_norm, target_norm, reduction="none", beta=0.25) * step_w).mean()
+            use_amp = str(device).startswith("cuda") and torch.cuda.is_available()
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                pred_norm = policy(imgs, proprio)
+                # Weight earlier steps in the chunk slightly higher for crisp reactive tracking.
+                h = pred_norm.shape[1]
+                step_w = torch.linspace(1.35, 0.65, steps=h, device=device).view(1, h, 1)
+                loss = (F.smooth_l1_loss(pred_norm.float(), target_norm, reduction="none", beta=0.25) * step_w).mean()
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -500,8 +501,9 @@ def evaluate_student(
         peak_joint = 0.0
         peak_obj_speed = 0.0
         ep_infer_ms: list[float] = []
-        cached_chunk: np.ndarray | None = None
-        chunk_ptr = 0
+        # ACT-style exponential temporal ensembling over overlapping predicted action chunks.
+        ens_queue: list[tuple[int, np.ndarray]] = []
+        decay = 0.5
 
         try:
             for step_idx in range(n_steps):
@@ -517,20 +519,32 @@ def evaluate_student(
                 proprio = extract_proprio(sanitized_obs, task.robot)
                 q_curr = np.asarray(sanitized_obs["q"], dtype=np.float64)
 
-                if cached_chunk is None or chunk_ptr >= exec_steps:
+                if step_idx % exec_steps == 0 or not ens_queue:
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     t_inf = time.perf_counter()
-                    cached_chunk = student.predict_joint_chunk(views, proprio, q_curr, device=torch_device)
+                    chunk = student.predict_joint_chunk(views, proprio, q_curr, device=torch_device)
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     ms = (time.perf_counter() - t_inf) * 1000.0
                     ep_infer_ms.append(ms)
                     all_infer_ms.append(ms)
-                    chunk_ptr = 0
+                    ens_queue.append((step_idx, chunk))
 
-                q_cmd = cached_chunk[chunk_ptr]
-                chunk_ptr += 1
+                # Blend all chunks covering current `step_idx` with exponential recency weighting.
+                valid_preds: list[np.ndarray] = []
+                weights: list[float] = []
+                new_queue: list[tuple[int, np.ndarray]] = []
+                for start_t, ch in ens_queue:
+                    offset = step_idx - start_t
+                    if 0 <= offset < ch.shape[0]:
+                        new_queue.append((start_t, ch))
+                        valid_preds.append(ch[offset])
+                        weights.append(float(np.exp(-decay * offset)))
+                ens_queue = new_queue
+                w_arr = np.asarray(weights, dtype=np.float64)
+                w_arr /= w_arr.sum()
+                q_cmd = sum(w * p for w, p in zip(w_arr, valid_preds, strict=True))
 
                 applied_q = delay_buf.push_and_pop(q_cmd)
                 obs_list, step_forces = env.step([{"joint_target_q": applied_q}], current_obs=obs_list)
@@ -639,8 +653,8 @@ def render_student_rollout_mp4(
 
     frames: list[np.ndarray] = []
     meta: list[tuple[float, float, float]] = []
-    cached_chunk: np.ndarray | None = None
-    chunk_ptr = 0
+    ens_queue: list[tuple[int, np.ndarray]] = []
+    decay = 0.5
     peak_contact = 0.0
     peak_joint = 0.0
     peak_obj_speed = 0.0
@@ -657,18 +671,29 @@ def render_student_rollout_mp4(
             proprio = extract_proprio(sanitized_obs, task.robot)
             q_curr = np.asarray(sanitized_obs["q"], dtype=np.float64)
 
-            if cached_chunk is None or chunk_ptr >= exec_steps:
+            if step_idx % exec_steps == 0 or not ens_queue:
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t_inf = time.perf_counter()
-                cached_chunk = student.predict_joint_chunk(views, proprio, q_curr, device=torch_device)
+                chunk = student.predict_joint_chunk(views, proprio, q_curr, device=torch_device)
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 infer_ms_list.append((time.perf_counter() - t_inf) * 1000.0)
-                chunk_ptr = 0
+                ens_queue.append((step_idx, chunk))
 
-            q_cmd = cached_chunk[chunk_ptr]
-            chunk_ptr += 1
+            valid_preds: list[np.ndarray] = []
+            weights: list[float] = []
+            new_queue: list[tuple[int, np.ndarray]] = []
+            for start_t, ch in ens_queue:
+                offset = step_idx - start_t
+                if 0 <= offset < ch.shape[0]:
+                    new_queue.append((start_t, ch))
+                    valid_preds.append(ch[offset])
+                    weights.append(float(np.exp(-decay * offset)))
+            ens_queue = new_queue
+            w_arr = np.asarray(weights, dtype=np.float64)
+            w_arr /= w_arr.sum()
+            q_cmd = sum(w * p for w, p in zip(w_arr, valid_preds, strict=True))
 
             obs_list, step_forces = env.step([{"joint_target_q": q_cmd}], current_obs=obs_list)
             cf = float(step_forces["contact_force_n"][0])

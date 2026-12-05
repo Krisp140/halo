@@ -95,9 +95,9 @@ def compute_wrist_camera(obs: dict[str, Any], robot: str) -> CameraSpec:
         l_pos = np.asarray(obs["left"]["ee_pos"], dtype=np.float64)
         r_pos = np.asarray(obs["right"]["ee_pos"], dtype=np.float64)
         mid = 0.5 * (l_pos + r_pos)
-        # Dynamic close-up front-wrist camera tracking the bimanual manipulation zone.
-        cam_pos = np.array([mid[0] + 0.34, mid[1], max(mid[2] + 0.24, 0.22)], dtype=np.float64)
-        target = np.array([mid[0], mid[1], max(mid[2] - 0.05, 0.03)], dtype=np.float64)
+        # Dynamic close-up front-wrist camera tracking the bimanual manipulation zone with full workspace framing.
+        cam_pos = np.array([mid[0] + 0.56, mid[1] + 0.04, max(mid[2] + 0.36, 0.34)], dtype=np.float64)
+        target = np.array([mid[0], mid[1], max(mid[2] - 0.06, 0.04)], dtype=np.float64)
         return CameraSpec(
             pos=(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2])),
             target=(float(target[0]), float(target[1]), float(target[2])),

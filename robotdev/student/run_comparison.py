@@ -56,7 +56,7 @@ def extract_selected_teacher_policy(eval_dir: pathlib.Path, task_name: str) -> t
             key=lambda e: float((e.get("dev_reports") or [{}])[-1].get("success_rate", 0.0)),
         )
 
-    code = chosen_ep.get("final_policy_source")
+    code = chosen_ep.get("policy_code") or chosen_ep.get("final_policy_source")
     meta = {
         "repeat_idx": chosen_ep.get("repeat_idx", 0),
         "dev_sr": float((chosen_ep.get("dev_reports") or [{}])[-1].get("success_rate", 0.0)),
