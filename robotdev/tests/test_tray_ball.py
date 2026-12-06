@@ -232,3 +232,33 @@ class Policy:
     )
     assert rep_whip.success_rate == 0.0
     assert not rep_whip.force_summary["all_worlds_within_bounds"]
+
+
+def test_linear_parallel_tcp_prop_spec_and_student_wrapper(tmp_path) -> None:
+    """Confirm linear_4310 TCP offset, PropSpec JSON override, and standalone zero-privileged student wrapper."""
+    from robotdev.tray_ball.distill_student import (
+        TrayBallVisionStudent,
+        TrayStudentConfig,
+        load_student_policy,
+        save_student_checkpoint,
+    )
+    from robotdev.tray_ball.rig_spec import PropSpec, YAM_TCP_LINEAR_PARALLEL, get_tcp_offset
+
+    assert np.allclose(get_tcp_offset("linear_parallel"), [0.0, 0.0, 0.1347])
+    assert np.allclose(YAM_TCP_LINEAR_PARALLEL, [0.0, 0.0, 0.1347])
+
+    prop = PropSpec(tray_depth_x=0.24, tray_width_y=0.32, tray_thickness_z=0.006, tray_mass_kg=0.28, ball_radius_m=0.02135, ball_mass_kg=0.0459)
+    pjson = tmp_path / "prop.json"
+    pjson.write_text(prop.to_json(), encoding="utf-8")
+    loaded = PropSpec.from_json_file(pjson)
+    assert loaded == prop
+    assert abs(loaded.grasp_span_m - 0.330) < 1e-6
+
+    # Save & load standalone real-rig wrapper on CPU and verify (rgb, q12, qd12) -> q12_target
+    cfg = TrayStudentConfig(backbone="light_cnn", gripper_mode="linear_parallel")
+    model = TrayBallVisionStudent(cfg)
+    ckpt = save_student_checkpoint(model, cfg, tmp_path / "student_policy.pt")
+    pol = load_student_policy(ckpt, device="cpu")
+    out = pol(np.zeros((720, 1280, 3), dtype=np.uint8), np.zeros(12), np.zeros(12))
+    assert out.shape == (12,)
+    assert np.all(np.isfinite(out))

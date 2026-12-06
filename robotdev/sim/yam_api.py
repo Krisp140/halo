@@ -60,7 +60,12 @@ def _rot_z(theta: float) -> np.ndarray:
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
 
 
-def _yam_chain(q: np.ndarray, base_pos: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], list[np.ndarray]]:
+def _yam_chain(
+    q: np.ndarray,
+    base_pos: np.ndarray,
+    *,
+    tcp_offset: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], list[np.ndarray]]:
     """Compute world-local TCP position, link_6 rotation, and 6 joint origins/axes."""
     p = np.asarray(base_pos, dtype=np.float64).copy()
     R = np.eye(3, dtype=np.float64)
@@ -72,25 +77,36 @@ def _yam_chain(q: np.ndarray, base_pos: np.ndarray) -> tuple[np.ndarray, np.ndar
         origins.append(p.copy())
         axes.append(R[:, 2].copy())
         R = R @ _rot_z(float(q[i]))
-    tcp_pos = p + R @ YAM_TCP_IN_LINK6
+    off = YAM_TCP_IN_LINK6 if tcp_offset is None else np.asarray(tcp_offset, dtype=np.float64)
+    tcp_pos = p + R @ off
     return tcp_pos, R, origins, axes
 
 
-def yam_fk(q: np.ndarray, base_pos: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[np.ndarray, np.ndarray]:
+def yam_fk(
+    q: np.ndarray,
+    base_pos: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0),
+    *,
+    tcp_offset: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Analytical forward kinematics for one YAM arm.
 
     Returns ``(tcp_pos[3], ee_quat_xyzw[4])`` where ``tcp_pos`` is the exact midpoint between
     the left and right finger pads and ``ee_quat_xyzw`` is the ``link_6`` orientation.
     """
     q_arr = np.asarray(q, dtype=np.float64)
-    pos, R, _, _ = _yam_chain(q_arr, np.asarray(base_pos, dtype=np.float64))
+    pos, R, _, _ = _yam_chain(q_arr, np.asarray(base_pos, dtype=np.float64), tcp_offset=tcp_offset)
     return pos, rot_to_quat(R)
 
 
-def yam_jacobian(q: np.ndarray, base_pos: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)) -> np.ndarray:
+def yam_jacobian(
+    q: np.ndarray,
+    base_pos: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0),
+    *,
+    tcp_offset: np.ndarray | None = None,
+) -> np.ndarray:
     """Analytical 6x6 geometric Jacobian mapping joint velocities to TCP ``[v_xyz, w_xyz]``."""
     q_arr = np.asarray(q, dtype=np.float64)
-    pos, _, origins, axes = _yam_chain(q_arr, np.asarray(base_pos, dtype=np.float64))
+    pos, _, origins, axes = _yam_chain(q_arr, np.asarray(base_pos, dtype=np.float64), tcp_offset=tcp_offset)
     J = np.zeros((6, 6), dtype=np.float64)
     for i in range(6):
         z = axes[i]
@@ -105,6 +121,7 @@ def yam_ik_step(
     target_quat: np.ndarray | None = None,
     *,
     base_pos: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0),
+    tcp_offset: np.ndarray | None = None,
     pos_gain: float = 1.0,
     rot_gain: float = 0.7,
     damping: float = 0.05,
@@ -115,7 +132,7 @@ def yam_ik_step(
     """Single real-time damped-least-squares IK step for one 6-DOF YAM arm (~0.08 ms)."""
     q_arm = np.asarray(q[:6], dtype=np.float64).copy()
     bp = np.asarray(base_pos, dtype=np.float64)
-    pos, R, origins, axes = _yam_chain(q_arm, bp)
+    pos, R, origins, axes = _yam_chain(q_arm, bp, tcp_offset=tcp_offset)
 
     pos_err = pos_gain * (np.asarray(target_pos, dtype=np.float64) - pos)
 

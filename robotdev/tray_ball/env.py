@@ -10,6 +10,7 @@ ball-on-tray containment, force/speed bounds, and <5 ms/step latency).
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -52,8 +53,13 @@ from robotdev.tray_ball.rig_spec import (
     BALL_MASS_NOMINAL,
     BALL_RADIUS,
     GRIPPER_MAX_PINCH_N,
+    GRIPPER_MODE_ENV_VAR,
     GRIPPER_MU_NOMINAL,
     LEFT_BASE_POS,
+    LINEAR_PAD_FACE_Y_M,
+    LINEAR_PAD_FACE_Z_M,
+    LINEAR_PAD_THICK_X_M,
+    PROP_SPEC_ENV_VAR,
     RIGHT_BASE_POS,
     TRAY_COLOR_RGB,
     TRAY_HALF_X,
@@ -61,6 +67,10 @@ from robotdev.tray_ball.rig_spec import (
     TRAY_HALF_Z,
     TRAY_MASS_NOMINAL,
     TRAY_NOMINAL_CENTER,
+    PropSpec,
+    get_active_gripper_mode,
+    get_active_prop_spec,
+    get_tcp_offset,
 )
 
 
@@ -137,6 +147,9 @@ class TrayBallSteelEnv:
         device: str = "cuda:0",
         hide_visuals: bool = True,
         world_spacing: tuple[float, float, float] = (2.2, 2.2, 0.0),
+        gripper_mode: str = "crank",
+        prop_spec: PropSpec | None = None,
+        show_target_marker: bool = True,
     ) -> None:
         if not world_specs:
             raise ValueError("world_specs must be non-empty")
@@ -150,6 +163,20 @@ class TrayBallSteelEnv:
         self.sim_dt = self.ctrl_dt / self.substeps
         self.device = device
         self.mjcf_path = resolve_yam_mjcf()
+        self.gripper_mode = get_active_gripper_mode(gripper_mode)
+        self.tcp_offset = get_tcp_offset(self.gripper_mode)
+        self.prop_spec = get_active_prop_spec(prop_spec)
+        self._tray_half_x = self.prop_spec.tray_half_x
+        self._tray_half_y = self.prop_spec.tray_half_y
+        self._tray_half_z = self.prop_spec.tray_half_z
+        self._grasp_span_m = self.prop_spec.grasp_span_m
+        self._g_left_local = np.array([0.0, +0.5 * self._grasp_span_m, 0.0], dtype=np.float64)
+        self._g_right_local = np.array([0.0, -0.5 * self._grasp_span_m, 0.0], dtype=np.float64)
+        self._tray_mass_scale = self.prop_spec.tray_mass_kg / TRAY_MASS_NOMINAL
+        self._ball_mass_scale = self.prop_spec.ball_mass_kg / BALL_MASS_NOMINAL
+        self._ball_radius_override = (
+            self.prop_spec.ball_radius_m if abs(self.prop_spec.ball_radius_m - BALL_RADIUS) > 1e-6 else None
+        )
 
         scene = newton.ModelBuilder()
         scene.rigid_gap = 0.002
@@ -201,21 +228,77 @@ class TrayBallSteelEnv:
 
             # Disable arm-to-tray micro-chatter; arms couple to tray via compliant 6-DOF bilateral pinch wrench
             collide_flag = int(newton.ShapeFlags.COLLIDE_SHAPES)
+            visible_flag = int(newton.ShapeFlags.VISIBLE)
             for si in range(len(wb.shape_body)):
                 wb.shape_gap[si] = 0.002
                 wb.shape_flags[si] &= ~collide_flag
+                # When using real-rig `linear_4310` parallel-jaw grippers, hide stock crank finger meshes
+                if self.gripper_mode == "linear_parallel":
+                    local_b = int(wb.shape_body[si])
+                    if (local_b % YAM_BODIES_PER_ARM) >= 7:
+                        wb.shape_flags[si] &= ~visible_flag
+
+            # Attach clean dark matte `linear_4310` parallel-jaw actuator + finger pad boxes (10.8 mm x 9.0 mm face)
+            if self.gripper_mode == "linear_parallel" and not hide_visuals:
+                vis_only_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0, gap=0.0, is_solid=False)
+                dark_matte = (0.14, 0.15, 0.17)
+                rail_matte = (0.20, 0.21, 0.24)
+                pad_z = float(self.tcp_offset[2])  # 0.1347 m along +Z_l6
+                pad_hx = LINEAR_PAD_THICK_X_M * 0.5  # 3.0 mm half-thickness along X_l6
+                pad_hy = LINEAR_PAD_FACE_Y_M * 0.5  # 4.5 mm half-width (9.0 mm face)
+                pad_hz = LINEAR_PAD_FACE_Z_M * 0.5  # 5.4 mm half-length (10.8 mm face)
+                pad_x_off = self._tray_half_z + pad_hx + 0.0005  # clamps flush on top & bottom of tray edge
+                for arm_idx in range(2):
+                    l6_b = arm_idx * YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
+                    s_before = len(wb.shape_body)
+                    # Compact linear_4310 housing behind parallel rails
+                    wb.add_shape_box(
+                        l6_b,
+                        xform=wp.transform((0.0, 0.0, 0.072), wp.quat_identity()),
+                        hx=0.026,
+                        hy=0.016,
+                        hz=0.024,
+                        cfg=vis_only_cfg,
+                        color=rail_matte,
+                        label=f"linear4310_housing_{arm_idx}",
+                    )
+                    # Parallel finger bars + 10.8 mm x 9.0 mm dark matte pinch pads on +/-X_l6
+                    for sign in (-1.0, +1.0):
+                        wb.add_shape_box(
+                            l6_b,
+                            xform=wp.transform((sign * (pad_x_off + 0.002), 0.0, 0.112), wp.quat_identity()),
+                            hx=0.0035,
+                            hy=0.0055,
+                            hz=0.019,
+                            cfg=vis_only_cfg,
+                            color=rail_matte,
+                            label=f"linear4310_stem_{arm_idx}_{int(sign)}",
+                        )
+                        wb.add_shape_box(
+                            l6_b,
+                            xform=wp.transform((sign * pad_x_off, 0.0, pad_z), wp.quat_identity()),
+                            hx=pad_hx,
+                            hy=pad_hy,
+                            hz=pad_hz,
+                            cfg=vis_only_cfg,
+                            color=dark_matte,
+                            label=f"linear4310_pad_{arm_idx}_{int(sign)}",
+                        )
+                    for si_vis in range(s_before, len(wb.shape_body)):
+                        wb.shape_flags[si_vis] &= ~collide_flag
 
             # Initialize arms cleanly at the exact tray pose (including tilted_start_recovery!)
             tc = np.asarray(spec.tray_center, dtype=np.float64)
             r0, p0, y0 = spec.init_tray_rpy
-            q_init = tray_home_q16(tc, r0, p0, y0)
+            q_init = tray_home_q16(tc, r0, p0, y0, gripper_mode=self.gripper_mode, prop_spec=self.prop_spec)
             wb.joint_q[:YAM_BIMANUAL_DOFS] = q_init.tolist()
 
-            # Add rigid dark matte rimless tray (0.26 x 0.34 x 0.008 m)
+            # Add rigid dark matte rimless tray (parameterized by PropSpec)
             R0 = tray_rpy_to_rot(r0, p0, y0)
             q0_xyzw = rot_to_quat(R0)
-            tray_vol = (2.0 * TRAY_HALF_X) * (2.0 * TRAY_HALF_Y) * (2.0 * TRAY_HALF_Z)
-            tray_density = float(spec.tray_mass_kg) / tray_vol
+            tray_mass_eff = float(spec.tray_mass_kg) * self._tray_mass_scale
+            tray_vol = (2.0 * self._tray_half_x) * (2.0 * self._tray_half_y) * (2.0 * self._tray_half_z)
+            tray_density = tray_mass_eff / tray_vol
             tray_b = wb.add_body(
                 xform=wp.transform(tuple(float(v) for v in tc), wp.quat(*[float(v) for v in q0_xyzw])),
                 label="tray",
@@ -223,9 +306,9 @@ class TrayBallSteelEnv:
             wb.add_shape_box(
                 tray_b,
                 xform=wp.transform_identity(),
-                hx=TRAY_HALF_X,
-                hy=TRAY_HALF_Y,
-                hz=TRAY_HALF_Z,
+                hx=self._tray_half_x,
+                hy=self._tray_half_y,
+                hz=self._tray_half_z,
                 cfg=newton.ModelBuilder.ShapeConfig(density=tray_density, mu=0.55, gap=0.002),
                 color=spec.tray_color,
                 label="tray_plate",
@@ -233,7 +316,7 @@ class TrayBallSteelEnv:
 
             # Optional visual target bullseye marker (zero-collision thin disc painted on tray surface!)
             tgt_xy = spec.goal.get("target_xy")
-            if tgt_xy is not None and not hide_visuals:
+            if tgt_xy is not None and not hide_visuals and show_target_marker:
                 no_col_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0, gap=0.0, is_solid=False)
                 tx, ty = float(tgt_xy[0]), float(tgt_xy[1])
                 tol = float(spec.goal.get("target_radius_m", 0.025))
@@ -241,7 +324,7 @@ class TrayBallSteelEnv:
                 s_idx_before = len(wb.shape_body)
                 wb.add_shape_cylinder(
                     tray_b,
-                    xform=wp.transform((tx, ty, TRAY_HALF_Z + 0.0005), wp.quat_identity()),
+                    xform=wp.transform((tx, ty, self._tray_half_z + 0.0005), wp.quat_identity()),
                     radius=tol,
                     half_height=0.0004,
                     cfg=no_col_cfg,
@@ -287,10 +370,12 @@ class TrayBallSteelEnv:
             drag_map: dict[str, float] = {}
             for bspec in spec.balls:
                 bx, by = float(bspec.local_xy[0]), float(bspec.local_xy[1])
-                b_local = np.array([bx, by, TRAY_HALF_Z + bspec.radius + 0.0002], dtype=np.float64)
+                b_rad = float(self._ball_radius_override) if self._ball_radius_override is not None else float(bspec.radius)
+                b_mass = float(bspec.mass_kg) * self._ball_mass_scale
+                b_local = np.array([bx, by, self._tray_half_z + b_rad + 0.0002], dtype=np.float64)
                 b_world = tc + R0 @ b_local
-                b_vol = (4.0 / 3.0) * np.pi * (bspec.radius**3)
-                b_dens = float(bspec.mass_kg) / b_vol
+                b_vol = (4.0 / 3.0) * np.pi * (b_rad**3)
+                b_dens = b_mass / b_vol
                 bb = wb.add_body(
                     xform=wp.transform(tuple(float(v) for v in b_world), wp.quat_identity()),
                     label=bspec.name,
@@ -298,7 +383,7 @@ class TrayBallSteelEnv:
                 wb.add_shape_sphere(
                     bb,
                     xform=wp.transform_identity(),
-                    radius=bspec.radius,
+                    radius=b_rad,
                     cfg=newton.ModelBuilder.ShapeConfig(density=b_dens, mu=bspec.mu, gap=0.002),
                     color=bspec.color,
                     label=bspec.name,
@@ -422,24 +507,24 @@ class TrayBallSteelEnv:
             # First measure left-right TCP separation to detect bimanual tearing!
             l6_l = b0 + YAM_LINK6_LOCAL_BODY
             l6_r = b0 + YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
-            tcp_l = bq[l6_l, :3].astype(np.float64) + quat_to_rot(bq[l6_l, 3:7].astype(np.float64)) @ YAM_TCP_IN_LINK6
-            tcp_r = bq[l6_r, :3].astype(np.float64) + quat_to_rot(bq[l6_r, 3:7].astype(np.float64)) @ YAM_TCP_IN_LINK6
+            tcp_l = bq[l6_l, :3].astype(np.float64) + quat_to_rot(bq[l6_l, 3:7].astype(np.float64)) @ self.tcp_offset
+            tcp_r = bq[l6_r, :3].astype(np.float64) + quat_to_rot(bq[l6_r, 3:7].astype(np.float64)) @ self.tcp_offset
             hand_span = float(np.linalg.norm(tcp_l - tcp_r))
-            drift = abs(hand_span - TRAY_GRASP_SPAN_M)
+            drift = abs(hand_span - self._grasp_span_m)
             tearing_drift[w] = drift
 
             # If agent tears hands apart > 45 mm beyond tray width, physical grasp slips/breaks!
             grasp_active = drift < 0.045
             if grasp_active:
-                for arm_idx, (g_loc, R_hand) in enumerate(((TRAY_LEFT_GRASP_LOCAL, R_LEFT_GRASP), (TRAY_RIGHT_GRASP_LOCAL, R_RIGHT_GRASP))):
+                for arm_idx, (g_loc, R_hand) in enumerate(((self._g_left_local, R_LEFT_GRASP), (self._g_right_local, R_RIGHT_GRASP))):
                     l6 = b0 + arm_idx * YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
                     l6p = bq[l6, :3].astype(np.float64)
                     l6R = quat_to_rot(bq[l6, 3:7].astype(np.float64))
                     l6v = bqd[l6, :3].astype(np.float64)
                     l6w = bqd[l6, 3:6].astype(np.float64)
 
-                    tcp_p = l6p + l6R @ YAM_TCP_IN_LINK6
-                    tcp_v = l6v + np.cross(l6w, l6R @ YAM_TCP_IN_LINK6)
+                    tcp_p = l6p + l6R @ self.tcp_offset
+                    tcp_v = l6v + np.cross(l6w, l6R @ self.tcp_offset)
                     tcps.append(tcp_p)
 
                     r_tray = tR @ g_loc
@@ -508,10 +593,10 @@ class TrayBallSteelEnv:
                 l6_pos = bq[l6_idx, :3].astype(np.float64) - origin
                 l6_quat = bq[l6_idx, 3:7].astype(np.float64)
                 l6_R = quat_to_rot(l6_quat)
-                tcp_pos = l6_pos + l6_R @ YAM_TCP_IN_LINK6
+                tcp_pos = l6_pos + l6_R @ self.tcp_offset
                 l6_lin = bqd[l6_idx, :3].astype(np.float64)
                 l6_ang = bqd[l6_idx, 3:6].astype(np.float64)
-                tcp_vel = l6_lin + np.cross(l6_ang, l6_R @ YAM_TCP_IN_LINK6)
+                tcp_vel = l6_lin + np.cross(l6_ang, l6_R @ self.tcp_offset)
                 qa = q16[arm_idx * 8 : (arm_idx + 1) * 8]
                 qda = qd16[arm_idx * 8 : (arm_idx + 1) * 8]
                 return {
@@ -557,9 +642,10 @@ class TrayBallSteelEnv:
                 bw = bqd[gb, 3:6].astype(np.float64)
                 local_pos = world_to_tray_frame(bp, tp, tq)
                 local_vel = world_vel_to_tray_frame(bv - tv, tq)
+                b_rad = float(self._ball_radius_override) if self._ball_radius_override is not None else float(bspec.radius)
                 on_tray = bool(
-                    abs(local_pos[0]) <= (TRAY_HALF_X + bspec.radius * 0.6)
-                    and abs(local_pos[1]) <= (TRAY_HALF_Y + bspec.radius * 0.6)
+                    abs(local_pos[0]) <= (self._tray_half_x + b_rad * 0.6)
+                    and abs(local_pos[1]) <= (self._tray_half_y + b_rad * 0.6)
                     and (-0.015 <= local_pos[2] <= 0.14)
                 )
                 objects_obs[bspec.name] = {
@@ -714,6 +800,10 @@ class TrayBallSteelEnv:
         hold_n = max(1, int(action_hold_steps))
         cached_actions: list[Any] | None = None
 
+        prev_grip_env = os.environ.get(GRIPPER_MODE_ENV_VAR)
+        prev_prop_env = os.environ.get(PROP_SPEC_ENV_VAR)
+        os.environ[GRIPPER_MODE_ENV_VAR] = self.gripper_mode
+        os.environ[PROP_SPEC_ENV_VAR] = self.prop_spec.to_json()
         try:
             with RealTimePolicyRunner(
                 policy_source,
@@ -794,6 +884,15 @@ class TrayBallSteelEnv:
         except (TimeoutError, RuntimeError, ValueError) as exc:
             termination_error = str(exc)
             latency_stats = LatencyStats(cap_ms=latency_cap_ms, terminated_reason=termination_error)
+        finally:
+            if prev_grip_env is None:
+                os.environ.pop(GRIPPER_MODE_ENV_VAR, None)
+            else:
+                os.environ[GRIPPER_MODE_ENV_VAR] = prev_grip_env
+            if prev_prop_env is None:
+                os.environ.pop(PROP_SPEC_ENV_VAR, None)
+            else:
+                os.environ[PROP_SPEC_ENV_VAR] = prev_prop_env
 
         sim_wall = time.perf_counter() - t0
         assert latency_stats is not None

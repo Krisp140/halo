@@ -13,7 +13,11 @@ World frame:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -25,6 +29,93 @@ LEFT_BASE_POS = np.array([0.0, +0.30, 0.0], dtype=np.float64)
 RIGHT_BASE_POS = np.array([0.0, -0.30, 0.0], dtype=np.float64)
 COMFORTABLE_REACH_MIN_M: float = 0.15
 COMFORTABLE_REACH_MAX_M: float = 0.47
+
+# --- Gripper Modes: Stock MuJoCo Crank vs. Physical Real-Rig `linear_4310` Parallel-Jaw ---
+YAM_TCP_CRANK = np.array([0.0, -0.044, 0.1065], dtype=np.float64)
+YAM_TCP_LINEAR_PARALLEL = np.array([0.0, 0.0, 0.1347], dtype=np.float64)
+# Physical `linear_4310` finger pad face: 10.8 mm (along +Z_l6) x 9.0 mm (along Y_l6), 6.0 mm pad thickness (along X_l6)
+LINEAR_PAD_FACE_Z_M: float = 0.0108
+LINEAR_PAD_FACE_Y_M: float = 0.0090
+LINEAR_PAD_THICK_X_M: float = 0.0060
+GRIPPER_MODE_ENV_VAR = "TRAY_BALL_GRIPPER_MODE"
+PROP_SPEC_ENV_VAR = "TRAY_BALL_PROP_SPEC_JSON"
+
+
+def get_tcp_offset(gripper_mode: str = "crank") -> np.ndarray:
+    """Return exact link_6 -> TCP offset in meters for 'crank' or 'linear_parallel' (`linear_4310`)."""
+    mode = str(gripper_mode).strip().lower()
+    if mode in ("linear_parallel", "linear_4310", "linear"):
+        return YAM_TCP_LINEAR_PARALLEL.copy()
+    if mode == "crank":
+        return YAM_TCP_CRANK.copy()
+    raise ValueError(f"Unsupported gripper_mode {gripper_mode!r}; expected 'crank' or 'linear_parallel'")
+
+
+def get_active_gripper_mode(explicit: str | None = None) -> str:
+    """Resolve active gripper mode (explicit arg > env var > 'crank' default for Stage A compatibility)."""
+    raw = explicit if explicit is not None else os.environ.get(GRIPPER_MODE_ENV_VAR, "crank")
+    mode = str(raw).strip().lower()
+    return "linear_parallel" if mode in ("linear_parallel", "linear_4310", "linear") else "crank"
+
+
+@dataclass(frozen=True)
+class PropSpec:
+    """Parameterized physical tray & ball measurements for one-command real-prop re-distillation."""
+
+    tray_depth_x: float = 0.26
+    tray_width_y: float = 0.34
+    tray_thickness_z: float = 0.008
+    tray_mass_kg: float = 0.30
+    ball_radius_m: float = 0.020
+    ball_mass_kg: float = 0.035
+
+    @property
+    def tray_half_x(self) -> float:
+        return self.tray_depth_x * 0.5
+
+    @property
+    def tray_half_y(self) -> float:
+        return self.tray_width_y * 0.5
+
+    @property
+    def tray_half_z(self) -> float:
+        return self.tray_thickness_z * 0.5
+
+    @property
+    def grasp_span_m(self) -> float:
+        # Grasp pads sit 5 mm outside each nominal tray edge (0.34 m tray -> 0.350 m span)
+        return self.tray_width_y + 0.010
+
+    def to_dict(self) -> dict[str, float]:
+        return {k: float(v) for k, v in asdict(self).items()}
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> PropSpec:
+        if not data:
+            return cls()
+        fields = ("tray_depth_x", "tray_width_y", "tray_thickness_z", "tray_mass_kg", "ball_radius_m", "ball_mass_kg")
+        kwargs = {k: float(data[k]) for k in fields if k in data and data[k] is not None}
+        return cls(**kwargs)
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> PropSpec:
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+DEFAULT_PROP_SPEC = PropSpec()
+
+
+def get_active_prop_spec(explicit: PropSpec | None = None) -> PropSpec:
+    """Resolve active PropSpec (explicit arg > TRAY_BALL_PROP_SPEC_JSON env var > DEFAULT_PROP_SPEC)."""
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get(PROP_SPEC_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_PROP_SPEC
+    return PropSpec.from_dict(json.loads(raw))
 
 # --- Measured Arm & Gripper Dynamics (DR centers) ---
 ARM_KP_NOMINAL = np.array([80.0, 120.0, 80.0, 40.0, 10.0, 10.0], dtype=np.float64)

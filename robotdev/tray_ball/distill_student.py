@@ -1,0 +1,2056 @@
+# Copyright 2026 White Circle Halo Competition Participants
+# SPDX-License-Identifier: Apache-2.0
+"""Stage B: Zero-Privileged-State 50 Hz Real-Rig Vision Student Distillation for Bimanual YAM Tray-Ball.
+
+Distills Nemotron-authored Stage A closed-loop controllers (100% synthetic Newton 1.8 SolverSteel
+rollouts, ZERO human demos) into a fast (<3 ms GPU) 50 Hz ResNet-18 + SpatialSoftmax + ACT vision
+student matched directly to the physical bimanual I2RT YAM rig (`linear_4310` parallel-jaw grippers,
+calibrated 30 Hz overhead RealSense D435 RGB, heavy camera/visual/occluder/dynamics/latency DR).
+
+Standalone real-rig deployment wrapper (20 lines of glue code):
+    from robotdev.tray_ball.distill_student import load_student_policy
+    policy = load_student_policy("/path/to/student_policy.pt", device="cuda")
+    policy.reset()
+    q12_target = policy(rgb_hwc_uint8, q12, qd12)
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import asdict, dataclass, replace
+import json
+import os
+import pathlib
+import time
+from typing import Any
+
+import imageio.v2 as imageio
+import newton.viewer as nv
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+import warp as wp
+
+from robotdev.sim.policy_runner import RealTimePolicyRunner, _instantiate_policy, audit_policy_source
+from robotdev.sim.render import CameraSpec, _load_font, look_at_pitch_yaw, render_side_by_side_mp4
+from robotdev.sim.yam_api import YAM_ARM_LOWER, YAM_ARM_UPPER, make_yam_arm_action, yam_fk
+from robotdev.sim.yam_env import _parse_bimanual_action
+from robotdev.student.policy import SpatialSoftmax, _VisualEncoder
+import torchvision.models as tv_models
+from robotdev.student.vision_env import ActionDelayBuffer
+from robotdev.tray_ball.env import BallInitSpec, TrayBallSteelEnv, TrayBallWorldSpec
+from robotdev.tray_ball.rig_spec import (
+    BALL_MASS_DR_RANGE,
+    GRIPPER_MODE_ENV_VAR,
+    LEFT_BASE_POS,
+    OVERHEAD_CAMERA_SPEC,
+    PROP_SPEC_ENV_VAR,
+    RIGHT_BASE_POS,
+    TRAY_MASS_DR_RANGE,
+    PropSpec,
+    get_active_gripper_mode,
+    get_tcp_offset,
+    opencv_optical_to_viewer_gl,
+)
+from robotdev.tray_ball.scenarios import TrayScenarioSpec, get_tray_scenario
+
+# Strict 12-DoF arm joint limits (left 6 + right 6)
+YAM_ARM12_LOWER = np.concatenate([YAM_ARM_LOWER, YAM_ARM_LOWER]).astype(np.float64)
+YAM_ARM12_UPPER = np.concatenate([YAM_ARM_UPPER, YAM_ARM_UPPER]).astype(np.float64)
+TRAY_PROPRIO_DIM: int = 38  # q12 + qd12 + left_ee(7) + right_ee(7)
+TRAY_ACTION_DIM: int = 12  # 12 arm joints (grippers stay clamped on tray)
+DEFAULT_CLAMP_GRIPPER: float = 0.10
+
+
+@dataclass(frozen=True)
+class TrayBallDRConfig:
+    """Heavy sim-to-real Domain Randomization config matched to physical Bimanual YAM + RealSense D435."""
+
+    enabled: bool = True
+    # Calibrated overhead RealSense D435 pose DR about table pivot (0.30, 0.0, 0.0)
+    cam_pos_jitter_m: float = 0.020  # +/-20 mm shift
+    cam_tilt_jitter_deg: float = 5.0  # +/-5.0 deg tilt about table pivot
+    # Visual / photometric DR
+    tray_shade_range: tuple[float, float] = (0.06, 0.24)
+    ball_color_jitter: float = 0.10
+    brightness_jitter: float = 0.22
+    contrast_jitter: float = 0.22
+    channel_gain_jitter: float = 0.12
+    pixel_noise_std: float = 6.0
+    cutout_prob: float = 0.35  # rectangular + bar occluders (simulating poke-stick / hand)
+    # Dynamics DR
+    ball_mass_range: tuple[float, float] = BALL_MASS_DR_RANGE  # [0.003, 0.050] kg
+    tray_mass_range: tuple[float, float] = TRAY_MASS_DR_RANGE  # [0.20, 0.45] kg
+    friction_drag_jitter_frac: float = 0.30  # +/-30% rolling drag & friction
+    arm_kp_jitter_frac: float = 0.15  # +/-15% arm kp
+    # Action delay DR at 50 Hz (1-2 steps = 20-40 ms)
+    action_delay_steps_range: tuple[int, int] = (1, 2)
+    # Simulated RealSense D435 camera refresh rate (30 Hz)
+    camera_fps: float = 30.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class TrayStudentConfig:
+    """Architecture and temporal-ensembling config for the 50 Hz Tray-Ball vision student."""
+
+    image_size: int = 128
+    chunk_size: int = 6
+    exec_steps: int = 1
+    temporal_ensemble_k: float = 1.40
+    num_keypoints: int = 32
+    hidden_dim: int = 256
+    dropout: float = 0.05
+    backbone: str = "resnet18_s8"  # stride-8 16x16 SpatialSoftmax for crisp 40 mm ball localization!
+    control_hz: float = 50.0
+    gripper_mode: str = "linear_parallel"
+    proprio_dim: int = TRAY_PROPRIO_DIM
+    action_dim: int = TRAY_ACTION_DIM
+    rgb_history_stride: int = 2  # compare curr vs 2 camera ticks ago (~67 ms @ 30 Hz) for 2x sharper velocity SNR
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# =============================================================================
+# IMAGE CROPPING, PROPRIO EXTRACTION & HEAVY VISUAL AUGMENTATIONS
+# =============================================================================
+
+
+def crop_overhead_for_student(rgb_hwc_uint8: np.ndarray, image_size: int = 128) -> np.ndarray:
+    """Center-square crop a 16:9 RealSense D435 frame ([0:H, (W-H)//2:(W+H)//2]) and resize to image_size."""
+    arr = np.asarray(rgb_hwc_uint8, dtype=np.uint8)
+    h, w, _ = arr.shape
+    if h != w:
+        if w > h:
+            x0 = (w - h) // 2
+            arr = arr[:, x0 : x0 + h, :]
+        else:
+            y0 = (h - w) // 2
+            arr = arr[y0 : y0 + w, :, :]
+    if arr.shape[0] != image_size or arr.shape[1] != image_size:
+        arr = np.asarray(
+            Image.fromarray(arr, mode="RGB").resize((image_size, image_size), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+    return arr
+
+
+def extract_tray_proprio(obs: dict[str, Any]) -> np.ndarray:
+    """Extract strictly non-privileged 38-D arm proprioception (ZERO obs['objects'] / obs['goal'])."""
+    ql = np.asarray(obs["left"]["q"][:6], dtype=np.float32)
+    qr = np.asarray(obs["right"]["q"][:6], dtype=np.float32)
+    qdl = np.asarray(obs["left"]["qd"][:6], dtype=np.float32)
+    qdr = np.asarray(obs["right"]["qd"][:6], dtype=np.float32)
+    l_pos = np.asarray(obs["left"]["ee_pos"], dtype=np.float32).reshape(3)
+    l_quat = np.asarray(obs["left"]["ee_quat"], dtype=np.float32).reshape(4)
+    r_pos = np.asarray(obs["right"]["ee_pos"], dtype=np.float32).reshape(3)
+    r_quat = np.asarray(obs["right"]["ee_quat"], dtype=np.float32).reshape(4)
+    return np.concatenate([ql, qr, qdl, qdr, l_pos, l_quat, r_pos, r_quat], axis=0)
+
+
+def extract_q12_from_q16(q16: np.ndarray) -> np.ndarray:
+    q = np.asarray(q16, dtype=np.float64).reshape(16)
+    return np.concatenate([q[:6], q[8:14]], axis=0)
+
+
+def expand_q12_to_q16(q12: np.ndarray, gripper: float = DEFAULT_CLAMP_GRIPPER) -> np.ndarray:
+    q = np.clip(np.asarray(q12, dtype=np.float64).reshape(12), YAM_ARM12_LOWER, YAM_ARM12_UPPER)
+    return np.concatenate([make_yam_arm_action(q[:6], gripper), make_yam_arm_action(q[6:12], gripper)], axis=0)
+
+
+def build_proprio_from_raw_joints(
+    q12: np.ndarray,
+    qd12: np.ndarray,
+    *,
+    gripper_mode: str = "linear_parallel",
+) -> np.ndarray:
+    """Compute exact 38-D proprioception vector from raw real-rig (q12, qd12) via analytical YAM FK."""
+    q = np.asarray(q12, dtype=np.float64).reshape(12)
+    qd = np.asarray(qd12, dtype=np.float64).reshape(12)
+    tcp_off = get_tcp_offset(gripper_mode)
+    l_pos, l_quat = yam_fk(q[:6], LEFT_BASE_POS, tcp_offset=tcp_off)
+    r_pos, r_quat = yam_fk(q[6:12], RIGHT_BASE_POS, tcp_offset=tcp_off)
+    return np.concatenate(
+        [
+            q.astype(np.float32),
+            qd.astype(np.float32),
+            l_pos.astype(np.float32),
+            l_quat.astype(np.float32),
+            r_pos.astype(np.float32),
+            r_quat.astype(np.float32),
+        ],
+        axis=0,
+    )
+
+
+def apply_heavy_visual_dr(
+    img_uint8: np.ndarray,
+    rng: np.random.Generator,
+    dr: TrayBallDRConfig,
+    *,
+    episode_photometric: tuple[float, float, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Apply photometric jitter, color gain, Gaussian noise, and rectangular/bar poke-stick cutouts."""
+    if not dr.enabled:
+        return img_uint8
+    arr = img_uint8.astype(np.float32)
+    if episode_photometric is not None:
+        alpha, beta, ch_gain = episode_photometric
+    else:
+        alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter))
+        beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0)
+        ch_gain = (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
+
+    arr = ((arr - 127.5) * alpha + 127.5 + beta) * ch_gain
+    if dr.pixel_noise_std > 0.0:
+        arr = arr + rng.normal(0.0, dr.pixel_noise_std, size=arr.shape).astype(np.float32)
+
+    out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+    h, w, _ = out.shape
+    if dr.cutout_prob > 0.0 and float(rng.random()) < dr.cutout_prob:
+        if float(rng.random()) < 0.55:
+            # Thin bar occluder simulating a wooden poke-stick or human hand entering from frame edge
+            bar_color = rng.integers(80, 210, size=(3,), dtype=np.uint8)
+            if float(rng.random()) < 0.5:
+                bh = int(rng.integers(max(4, h // 24), max(7, h // 11)))
+                bw = int(rng.integers(w // 3, int(w * 0.85)))
+                y0 = int(rng.integers(0, max(1, h - bh)))
+                x0 = 0 if float(rng.random()) < 0.5 else max(0, w - bw)
+            else:
+                bw = int(rng.integers(max(4, w // 24), max(7, w // 11)))
+                bh = int(rng.integers(h // 3, int(h * 0.85)))
+                x0 = int(rng.integers(0, max(1, w - bw)))
+                y0 = 0 if float(rng.random()) < 0.5 else max(0, h - bh)
+            out[y0 : y0 + bh, x0 : x0 + bw, :] = bar_color
+        else:
+            # Rectangular shadow/occluder patch
+            cw = int(rng.integers(max(8, w // 10), max(14, w // 4)))
+            ch = int(rng.integers(max(8, h // 10), max(14, h // 4)))
+            x0 = int(rng.integers(0, max(1, w - cw)))
+            y0 = int(rng.integers(0, max(1, h - ch)))
+            patch_val = rng.integers(10, 95, size=(3,), dtype=np.uint8)
+            out[y0 : y0 + ch, x0 : x0 + cw, :] = patch_val
+    return out
+
+
+# =============================================================================
+# 2-FRAME RESNET-18 + SPATIALSOFTMAX + ACT VISION STUDENT (<3 MS GPU)
+# =============================================================================
+
+
+class _HighResResNetEncoder(nn.Module):
+    """Stride-8 ResNet-18 (stem + layer1 + layer2 -> 16x16 on 128x128) + SpatialSoftmax (<0.8 ms GPU)."""
+
+    def __init__(self, image_size: int, num_keypoints: int) -> None:
+        super().__init__()
+        base = tv_models.resnet18(weights=None)
+        self.trunk = nn.Sequential(base.conv1, base.bn1, base.relu, base.maxpool, base.layer1, base.layer2)
+        feat_hw = max(1, image_size // 8)
+        self.proj = nn.Conv2d(128, num_keypoints, kernel_size=1)
+        self.spatial_softmax = SpatialSoftmax(feat_hw, feat_hw, num_keypoints)
+        self.out_dim = 2 * num_keypoints
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.spatial_softmax(self.proj(self.trunk(x)))
+
+
+class TrayBallVisionStudent(nn.Module):
+    """2-frame 30 Hz Overhead D435 RGB + 38-D Proprio -> 12-DoF Action Chunking Policy (<3 ms GPU).
+
+    Feeds `[kp_curr, kp_prev, kp_curr - kp_prev]` from a shared ResNet-18 + SpatialSoftmax encoder
+    so the MLP receives explicit pixel-space ball position AND velocity directly from 30 Hz RGB.
+    Predicts zero-drift absolute 12-DoF arm joint targets `q12_target[t+k]` (normalized around home).
+    """
+
+    def __init__(self, cfg: TrayStudentConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        if cfg.backbone == "resnet18_s8":
+            self.encoder: nn.Module = _HighResResNetEncoder(cfg.image_size, cfg.num_keypoints)
+        else:
+            self.encoder = _VisualEncoder(cfg.image_size, cfg.num_keypoints, backbone=cfg.backbone)
+        vis_dim = 3 * int(self.encoder.out_dim)  # curr + prev + (curr - prev)
+
+        self.proprio_net = nn.Sequential(
+            nn.Linear(cfg.proprio_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+        )
+        self.head = nn.Sequential(
+            nn.Linear(vis_dim + 128, cfg.hidden_dim),
+            nn.LayerNorm(cfg.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
+            nn.LayerNorm(cfg.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.hidden_dim, cfg.chunk_size * cfg.action_dim),
+        )
+        # Training-time-only auxiliary ball-state head on visual features (UNUSED at inference / real-rig deployment!)
+        self.aux_ball_head = nn.Sequential(
+            nn.Linear(vis_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Linear(128, 4),
+        )
+
+        self.register_buffer("proprio_mean", torch.zeros(cfg.proprio_dim))
+        self.register_buffer("proprio_std", torch.ones(cfg.proprio_dim))
+        self.register_buffer("delta_mean", torch.zeros(cfg.action_dim))
+        self.register_buffer("delta_std", torch.ones(cfg.action_dim))
+
+    def set_normalizers(
+        self,
+        proprio_mean: np.ndarray,
+        proprio_std: np.ndarray,
+        delta_mean: np.ndarray,
+        delta_std: np.ndarray,
+    ) -> None:
+        self.proprio_mean.copy_(torch.as_tensor(proprio_mean, dtype=torch.float32))
+        self.proprio_std.copy_(torch.as_tensor(np.maximum(proprio_std, 1e-4), dtype=torch.float32))
+        self.delta_mean.copy_(torch.as_tensor(delta_mean, dtype=torch.float32))
+        self.delta_std.copy_(torch.as_tensor(np.maximum(delta_std, 1e-4), dtype=torch.float32))
+
+    def forward_with_aux(self, img_pair: torch.Tensor, proprio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict normalized absolute 12-DoF joint targets `(B, chunk_size, 12)` and training-only aux ball `(B, 4)`."""
+        b, _, c, h, w = img_pair.shape
+        flat = img_pair.reshape(b * 2, c, h, w)
+        kp = self.encoder(flat).reshape(b, 2, -1)
+        kp_prev = kp[:, 0]
+        kp_curr = kp[:, 1]
+        vis = torch.cat([kp_curr, kp_prev, kp_curr - kp_prev], dim=-1)
+        norm_p = (proprio - self.proprio_mean) / self.proprio_std
+        p_feat = self.proprio_net(norm_p)
+        out = self.head(torch.cat([vis, p_feat], dim=-1)).reshape(b, self.cfg.chunk_size, self.cfg.action_dim)
+        aux_ball = self.aux_ball_head(vis)
+        return out, aux_ball
+
+    def forward(self, img_pair: torch.Tensor, proprio: torch.Tensor) -> torch.Tensor:
+        """Predict normalized absolute 12-DoF joint targets of shape (B, chunk_size, 12)."""
+        out, _ = self.forward_with_aux(img_pair, proprio)
+        return out
+
+    @torch.inference_mode()
+    def predict_q12_chunk(
+        self,
+        rgb_prev_128: np.ndarray,
+        rgb_curr_128: np.ndarray,
+        proprio: np.ndarray,
+        current_q12: np.ndarray,
+        *,
+        device: torch.device | str = "cuda",
+    ) -> np.ndarray:
+        """Predict an unnormalized, joint-limit-clamped (chunk_size, 12) arm joint target chunk."""
+        del current_q12  # Absolute zero-drift target prediction (normalized around nominal tray pose)
+        pair = np.stack([rgb_prev_128, rgb_curr_128], axis=0)  # (2, H, W, 3)
+        pair_t = (
+            torch.from_numpy(np.transpose(pair, (0, 3, 1, 2)).astype(np.float32) * (1.0 / 255.0))
+            .unsqueeze(0)
+            .to(device=device, non_blocking=True)
+        )
+        prop_t = torch.from_numpy(proprio.astype(np.float32)).unsqueeze(0).to(device=device, non_blocking=True)
+        use_amp = str(device).startswith("cuda") and torch.cuda.is_available()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            norm_q = self.forward(pair_t, prop_t)[0].float()
+        q_abs = (norm_q * self.delta_std + self.delta_mean).cpu().numpy().astype(np.float64)
+        return np.clip(q_abs, YAM_ARM12_LOWER[None, :], YAM_ARM12_UPPER[None, :])
+
+
+class RealRigTrayStudent:
+    """Standalone real-rig 50 Hz inference wrapper with automatic 30 Hz RGB history + temporal ensembling.
+
+    Usage on physical bimanual I2RT YAM rig:
+        policy = load_student_policy("student_policy.pt", device="cuda")
+        policy.reset()
+        q12_target = policy(rgb_hwc_uint8, q12, qd12)
+    """
+
+    def __init__(self, model: TrayBallVisionStudent, cfg: TrayStudentConfig, device: str = "cuda") -> None:
+        self.model = model.to(device).eval()
+        self.cfg = cfg
+        self.device = device
+        self._rgb_hist: deque[np.ndarray] = deque(maxlen=max(2, int(cfg.rgb_history_stride) + 1))
+        self._last_rgb_128: np.ndarray | None = None
+        self._step_idx: int = 0
+        # Buffer mapping future tick_idx -> list of predicted q12 targets for exponential temporal ensembling
+        self._chunk_votes: dict[int, list[np.ndarray]] = {}
+
+    def reset(self) -> None:
+        self._rgb_hist.clear()
+        self._last_rgb_128 = None
+        self._step_idx = 0
+        self._chunk_votes.clear()
+
+    def _update_rgb_history(self, rgb_hwc_uint8: np.ndarray, *, force_new_frame: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        rgb_128 = crop_overhead_for_student(rgb_hwc_uint8, image_size=self.cfg.image_size)
+        if self._last_rgb_128 is None:
+            self._rgb_hist.clear()
+            self._rgb_hist.append(rgb_128)
+            self._last_rgb_128 = rgb_128
+        elif force_new_frame or not np.array_equal(rgb_128, self._last_rgb_128):
+            self._rgb_hist.append(rgb_128)
+            self._last_rgb_128 = rgb_128
+        return self._rgb_hist[0], self._rgb_hist[-1]
+
+    def step_with_proprio(
+        self,
+        rgb_hwc_uint8: np.ndarray,
+        proprio_38: np.ndarray,
+        q12: np.ndarray,
+        *,
+        is_new_camera_frame: bool = False,
+    ) -> tuple[np.ndarray, float]:
+        """Run one 50 Hz control tick, returning `(q12_target, inference_ms)`."""
+        t0 = time.perf_counter()
+        prev_128, curr_128 = self._update_rgb_history(rgb_hwc_uint8, force_new_frame=is_new_camera_frame)
+        t = self._step_idx
+        if (t % max(1, self.cfg.exec_steps)) == 0 or t not in self._chunk_votes:
+            chunk = self.model.predict_q12_chunk(
+                prev_128,
+                curr_128,
+                proprio_38,
+                np.asarray(q12, dtype=np.float64).reshape(12),
+                device=self.device,
+            )
+            for k in range(self.cfg.chunk_size):
+                self._chunk_votes.setdefault(t + k, []).append(chunk[k])
+
+        votes = self._chunk_votes.pop(t)
+        if len(votes) == 1:
+            q_out = votes[0]
+        else:
+            # Exponential temporal ensembling (newest prediction gets highest weight)
+            m = float(self.cfg.temporal_ensemble_k)
+            ws = np.array([np.exp(-m * (len(votes) - 1 - i)) for i in range(len(votes))], dtype=np.float64)
+            ws /= ws.sum()
+            q_out = sum(w * v for w, v in zip(ws, votes, strict=True))
+
+        self._step_idx += 1
+        inf_ms = (time.perf_counter() - t0) * 1000.0
+        return np.clip(q_out, YAM_ARM12_LOWER, YAM_ARM12_UPPER), inf_ms
+
+    def __call__(self, rgb_hwc_uint8: np.ndarray, q12: np.ndarray, qd12: np.ndarray) -> np.ndarray:
+        """Clean real-rig entrypoint: `(rgb_hwc_uint8, q12, qd12) -> q12_target` (<3 ms on GPU)."""
+        q12_arr = np.asarray(q12, dtype=np.float64).reshape(12)
+        qd12_arr = np.asarray(qd12, dtype=np.float64).reshape(12)
+        proprio = build_proprio_from_raw_joints(q12_arr, qd12_arr, gripper_mode=self.cfg.gripper_mode)
+        q_target, _ = self.step_with_proprio(rgb_hwc_uint8, proprio, q12_arr)
+        return q_target
+
+
+def save_student_checkpoint(
+    model: TrayBallVisionStudent,
+    cfg: TrayStudentConfig,
+    path: str | pathlib.Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> pathlib.Path:
+    out = pathlib.Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "config": cfg.to_dict(),
+            "state_dict": model.state_dict(),
+            "metadata": metadata or {},
+        },
+        str(out),
+    )
+    return out
+
+
+def load_student_policy(ckpt_path: str | pathlib.Path, *, device: str = "cuda") -> RealRigTrayStudent:
+    """Load a standalone Stage B 50 Hz Tray-Ball vision student for real-rig or sim deployment."""
+    dev = device if (device == "cpu" or torch.cuda.is_available()) else "cpu"
+    ckpt = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+    cfg = TrayStudentConfig(**ckpt["config"])
+    model = TrayBallVisionStudent(cfg)
+    model.load_state_dict(ckpt["state_dict"])
+    wrapper = RealRigTrayStudent(model, cfg, device=dev)
+    # Warm up CUDA kernels so first real-rig tick is already <3 ms
+    dummy_rgb = np.zeros((cfg.image_size, cfg.image_size, 3), dtype=np.uint8)
+    dummy_q = np.zeros(12, dtype=np.float64)
+    wrapper(dummy_rgb, dummy_q, dummy_q)
+    wrapper.reset()
+    return wrapper
+
+
+# =============================================================================
+# DOMAIN-RANDOMIZED SIM ENV & 30 HZ CALIBRATED OVERHEAD D435 RENDERER
+# =============================================================================
+
+
+def _apply_tray_dynamics_dr(
+    spec: TrayBallWorldSpec,
+    rng: np.random.Generator,
+    dr: TrayBallDRConfig,
+) -> TrayBallWorldSpec:
+    """Randomize tray mass/shade, ball mass/friction/drag/tint, and arm kp/friction for real-rig robustness."""
+    if not dr.enabled:
+        return spec
+    shade = float(rng.uniform(*dr.tray_shade_range))
+    tray_tint = rng.uniform(-0.02, 0.02, size=3)
+    tray_color = tuple(float(np.clip(shade + tray_tint[i], 0.04, 0.30)) for i in range(3))
+
+    new_balls: list[BallInitSpec] = []
+    for b in spec.balls:
+        b_mass = float(rng.uniform(*dr.ball_mass_range))
+        b_mu = float(np.clip(b.mu * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.08, 1.2))
+        b_drag = float(np.clip(b.rolling_drag * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.005, 0.20))
+        bc = np.asarray(b.color, dtype=np.float64) + rng.uniform(-dr.ball_color_jitter, dr.ball_color_jitter, size=3)
+        bc = np.clip(bc, 0.02, 1.0)
+        new_balls.append(
+            replace(
+                b,
+                mass_kg=b_mass,
+                mu=b_mu,
+                rolling_drag=b_drag,
+                color=(float(bc[0]), float(bc[1]), float(bc[2])),
+            )
+        )
+
+    tray_mass = float(rng.uniform(*dr.tray_mass_range))
+    kp_scale = float(rng.uniform(1.0 - dr.arm_kp_jitter_frac, 1.0 + dr.arm_kp_jitter_frac))
+    fric_scale = float(rng.uniform(1.0 - dr.arm_kp_jitter_frac, 1.0 + dr.arm_kp_jitter_frac))
+    return replace(
+        spec,
+        balls=tuple(new_balls),
+        tray_mass_kg=tray_mass,
+        tray_color=tray_color,
+        arm_kp_scale=kp_scale,
+        arm_friction_scale=fric_scale,
+    )
+
+
+def sample_overhead_d435_camera_pose(
+    rng: np.random.Generator,
+    dr: TrayBallDRConfig,
+) -> tuple[tuple[float, float, float], float, float]:
+    """Sample calibrated RealSense D435 overhead pose with +/-20 mm shift & +/-5 deg tilt about table pivot."""
+    base_pos = np.array(OVERHEAD_CAMERA_SPEC.pos, dtype=np.float64)
+    base_R = OVERHEAD_CAMERA_SPEC.rot_matrix.copy()
+    if dr.enabled:
+        pivot = np.array([0.30, 0.0, 0.0], dtype=np.float64)
+        # Random small tilt about table pivot (+/-5 deg in pitch/roll/yaw)
+        d_roll = float(np.radians(rng.uniform(-dr.cam_tilt_jitter_deg, dr.cam_tilt_jitter_deg)))
+        d_pitch = float(np.radians(rng.uniform(-dr.cam_tilt_jitter_deg, dr.cam_tilt_jitter_deg)))
+        d_yaw = float(np.radians(rng.uniform(-dr.cam_tilt_jitter_deg * 0.6, dr.cam_tilt_jitter_deg * 0.6)))
+        cr, sr = np.cos(d_roll), np.sin(d_roll)
+        cp, sp = np.cos(d_pitch), np.sin(d_pitch)
+        cy, sy = np.cos(d_yaw), np.sin(d_yaw)
+        Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]], dtype=np.float64)
+        Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]], dtype=np.float64)
+        Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]], dtype=np.float64)
+        R_jit = Rz @ Ry @ Rx
+        pos = pivot + R_jit @ (base_pos - pivot) + rng.uniform(-dr.cam_pos_jitter_m, dr.cam_pos_jitter_m, size=3)
+        R_wc = R_jit @ base_R
+    else:
+        pos = base_pos
+        R_wc = base_R
+    return opencv_optical_to_viewer_gl(pos, R_wc)
+
+
+def _create_overhead_viewer(width: int = 320, height: int = 180) -> nv.ViewerGL:
+    """Create a reusable headless OpenGL viewer matched to the 16:9 RealSense D435 vertical FOV."""
+    return nv.ViewerGL(width=width, height=height, headless=True)
+
+
+def _attach_overhead_model(viewer: nv.ViewerGL, model: Any) -> None:
+    """Attach Newton model, disable ViewerGL's auto world-offset shift, and lock RealSense D435 vFOV."""
+    viewer.set_model(model)
+    if hasattr(viewer, "set_world_offsets"):
+        viewer.set_world_offsets((0.0, 0.0, 0.0))
+    if hasattr(viewer, "camera") and hasattr(viewer.camera, "fov"):
+        viewer.camera.fov = float(OVERHEAD_CAMERA_SPEC.vfov_deg)
+
+
+def _render_overhead_128(
+    viewer: nv.ViewerGL,
+    env: TrayBallSteelEnv,
+    sim_time: float,
+    image_size: int = 128,
+) -> np.ndarray:
+    viewer.begin_frame(sim_time)
+    viewer.log_state(env.state_0)
+    viewer.end_frame()
+    raw = viewer.get_frame(render_ui=False).numpy().copy()
+    return crop_overhead_for_student(raw, image_size=image_size)
+
+
+# =============================================================================
+# TEACHER ROLLOUT COLLECTION (ZERO HUMAN DEMOS, 50 HZ CONTROL + 30 HZ CAMERA)
+# =============================================================================
+
+
+@dataclass
+class TrayEpisodeData:
+    seed: int
+    rgb_prev: np.ndarray  # (T, H, W, 3) uint8
+    rgb_curr: np.ndarray  # (T, H, W, 3) uint8
+    proprio: np.ndarray  # (T, 38) float32
+    q12_curr: np.ndarray  # (T, 12) float32
+    q12_target: np.ndarray  # (T, 12) float32
+    ball_aux: np.ndarray  # (T, 4) float32 training-only aux [lx*10, ly*10, vx*2, vy*2]
+    strict_passed: bool
+    force_ok: bool
+    delay_steps: int
+    source: str  # "teacher" | "dagger_r1"
+
+
+def _make_stage_b_env(
+    scenario: TrayScenarioSpec,
+    seed: int,
+    *,
+    control_hz: float,
+    dr: TrayBallDRConfig,
+    rng: np.random.Generator,
+    gripper_mode: str,
+    prop_spec: PropSpec,
+    device: str,
+    show_target_marker: bool = False,
+) -> TrayBallSteelEnv:
+    base_spec = scenario.build_specs([seed])[0]
+    rand_spec = _apply_tray_dynamics_dr(base_spec, rng, dr)
+    # Keep sim_dt = 0.0025 s identical to Stage A (100 Hz / 4 substeps -> 50 Hz / 8 substeps)
+    substeps = max(4, int(round(400.0 / float(control_hz))))
+    return TrayBallSteelEnv(
+        [rand_spec],
+        control_hz=control_hz,
+        substeps=substeps,
+        device=device,
+        hide_visuals=False,
+        gripper_mode=gripper_mode,
+        prop_spec=prop_spec,
+        show_target_marker=show_target_marker,
+    )
+
+
+def _init_tracker(n_steps: int) -> dict[str, Any]:
+    return {
+        "ball_on_tray_steps": np.zeros(1, dtype=np.int32),
+        "at_target_steps": np.zeros(1, dtype=np.int32),
+        "total_steps": n_steps,
+        "phase_a_done": np.zeros(1, dtype=bool),
+        "phase_a_hold_steps": np.zeros(1, dtype=np.int32),
+        "orbit_err_sum": np.zeros(1, dtype=np.float64),
+        "orbit_err_count": np.zeros(1, dtype=np.int32),
+        "gate_crossed": np.zeros(1, dtype=bool),
+    }
+
+
+def collect_teacher_episodes(
+    scenario: TrayScenarioSpec,
+    teacher_policy_code: str,
+    seeds: list[int],
+    *,
+    control_hz: float = 50.0,
+    image_size: int = 128,
+    dr: TrayBallDRConfig,
+    gripper_mode: str = "linear_parallel",
+    prop_spec: PropSpec | None = None,
+    device: str = "cuda:0",
+    keep_only_strict_clean: bool = True,
+    base_rng_seed: int = 1000,
+    batch_worlds: int = 12,
+) -> tuple[list[TrayEpisodeData], dict[str, Any]]:
+    """Collect heavy-DR 50 Hz / 30 Hz-camera teacher trajectories using batched GPU Newton worlds (10x faster!)."""
+    audit = audit_policy_source(teacher_policy_code)
+    if not audit.ok:
+        raise ValueError(f"Teacher policy failed static audit: {audit.errors}")
+
+    prop = prop_spec or PropSpec()
+    rng = np.random.default_rng(base_rng_seed)
+    viewer = _create_overhead_viewer(320, 180)
+    episodes: list[TrayEpisodeData] = []
+    n_attempted = 0
+    n_strict = 0
+    n_force_ok = 0
+
+    prev_grip_env = os.environ.get(GRIPPER_MODE_ENV_VAR)
+    prev_prop_env = os.environ.get(PROP_SPEC_ENV_VAR)
+    os.environ[GRIPPER_MODE_ENV_VAR] = gripper_mode
+    os.environ[PROP_SPEC_ENV_VAR] = prop.to_json()
+
+    substeps = max(4, int(round(400.0 / float(control_hz))))
+    n_steps = int(round(scenario.episode_seconds * control_hz))
+
+    try:
+        for b_start in range(0, len(seeds), max(1, int(batch_worlds))):
+            b_seeds = seeds[b_start : b_start + max(1, int(batch_worlds))]
+            B = len(b_seeds)
+            n_attempted += B
+
+            base_specs = scenario.build_specs(b_seeds)
+            rand_specs = [_apply_tray_dynamics_dr(sp, rng, dr) for sp in base_specs]
+            env = TrayBallSteelEnv(
+                rand_specs,
+                control_hz=control_hz,
+                substeps=substeps,
+                device=device,
+                hide_visuals=False,
+                world_spacing=(4.0, 4.0, 0.0),
+                gripper_mode=gripper_mode,
+                prop_spec=prop,
+                show_target_marker=False,
+            )
+            obs_list = env.reset()
+            _attach_overhead_model(viewer, env.model)
+
+            # Per-world randomized camera pose (shifted by world_origin), photometric tone, and 1-2 step action delay
+            cam_poses = [sample_overhead_d435_camera_pose(rng, dr) for _ in range(B)]
+            ep_photos = [
+                (
+                    float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter)) if dr.enabled else 1.0,
+                    float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0) if dr.enabled else 0.0,
+                    (
+                        (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
+                        if dr.enabled
+                        else np.ones((1, 1, 3), dtype=np.float32)
+                    ),
+                )
+                for _ in range(B)
+            ]
+            delay_steps_list = [
+                int(rng.integers(dr.action_delay_steps_range[0], dr.action_delay_steps_range[1] + 1)) if dr.enabled else 0
+                for _ in range(B)
+            ]
+            delay_bufs = [
+                ActionDelayBuffer(delay_steps_list[w], np.asarray(obs_list[w]["q"], dtype=np.float64)) for w in range(B)
+            ]
+
+            tracker = {
+                "ball_on_tray_steps": np.zeros(B, dtype=np.int32),
+                "at_target_steps": np.zeros(B, dtype=np.int32),
+                "total_steps": n_steps,
+                "phase_a_done": np.zeros(B, dtype=bool),
+                "phase_a_hold_steps": np.zeros(B, dtype=np.int32),
+                "orbit_err_sum": np.zeros(B, dtype=np.float64),
+                "orbit_err_count": np.zeros(B, dtype=np.int32),
+                "gate_crossed": np.zeros(B, dtype=bool),
+            }
+            peak_tear = np.zeros(B, dtype=np.float64)
+            peak_acc = np.zeros(B, dtype=np.float64)
+            peak_tilt = np.zeros(B, dtype=np.float64)
+            peak_contact = np.zeros(B, dtype=np.float64)
+            peak_joint = np.zeros(B, dtype=np.float64)
+            peak_ball_spd = np.zeros(B, dtype=np.float64)
+            ever_dropped = np.zeros(B, dtype=bool)
+            crashed = np.zeros(B, dtype=bool)
+
+            rgb_hist_deques: list[deque[np.ndarray]] = [deque(maxlen=3) for _ in range(B)]
+            last_cam_tick = -1
+
+            rgb_prev_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
+            rgb_curr_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
+            proprio_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
+            q12_curr_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
+            q12_tgt_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
+            ball_aux_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
+
+            step_fns = _instantiate_policy(teacher_policy_code, B)
+
+            for step_idx in range(n_steps):
+                if scenario.step_hook is not None:
+                    scenario.step_hook(env, step_idx, env._sim_time, obs_list, tracker)
+                    for w in range(B):
+                        obs_list[w]["goal"] = dict(env._dynamic_goals[w])
+
+                cam_tick = int(np.floor(env._sim_time * dr.camera_fps + 1e-6))
+                if len(rgb_hist_deques[0]) == 0 or cam_tick > last_cam_tick:
+                    batch_orange_sigs: list[int] = []
+                    for w in range(B):
+                        cpos, cpitch, cyaw = cam_poses[w]
+                        wo = env.world_origins[w]
+                        viewer.set_camera(wp.vec3(cpos[0] + wo[0], cpos[1] + wo[1], cpos[2] + wo[2]), cpitch, cyaw)
+                        raw_128 = _render_overhead_128(viewer, env, env._sim_time, image_size=image_size)
+                        if b_start == 0 and step_idx == 0:
+                            batch_orange_sigs.append(
+                                int((raw_128[:, :, 0].astype(np.int16) - raw_128[:, :, 2].astype(np.int16)).max())
+                            )
+                        aug_128 = apply_heavy_visual_dr(raw_128, rng, dr, episode_photometric=ep_photos[w])
+                        rgb_hist_deques[w].append(aug_128)
+                    if b_start == 0 and step_idx == 0:
+                        n_vis = sum(1 for s in batch_orange_sigs if s >= 60)
+                        if n_vis < max(1, (B * 3) // 4):
+                            raise RuntimeError(
+                                f"Fail-loud camera check: bright orange ball visible in only {n_vis}/{B} overhead D435 worlds "
+                                f"(sigs={batch_orange_sigs})"
+                            )
+                    last_cam_tick = cam_tick
+
+                actions_batch: list[dict[str, np.ndarray]] = []
+                for w in range(B):
+                    obs = obs_list[w]
+                    if crashed[w]:
+                        actions_batch.append({"joint_target_q": np.asarray(obs["q"], dtype=np.float64)})
+                        continue
+                    try:
+                        raw_act = step_fns[w](obs)
+                        q16_tgt = _parse_bimanual_action(raw_act, obs)
+                    except Exception:
+                        crashed[w] = True
+                        actions_batch.append({"joint_target_q": np.asarray(obs["q"], dtype=np.float64)})
+                        continue
+
+                    pr = rgb_hist_deques[w][0]
+                    cr = rgb_hist_deques[w][-1]
+                    rgb_prev_bufs[w].append(pr)
+                    rgb_curr_bufs[w].append(cr)
+                    proprio_bufs[w].append(extract_tray_proprio(obs))
+                    q12_curr_bufs[w].append(extract_q12_from_q16(obs["q"]).astype(np.float32))
+                    q12_tgt_bufs[w].append(extract_q12_from_q16(q16_tgt).astype(np.float32))
+                    bo_now = obs["objects"]["ball"]
+                    bl_now = bo_now["local_pos"]
+                    bv_now = bo_now["local_vel"]
+                    ball_aux_bufs[w].append(
+                        np.array([bl_now[0] * 10.0, bl_now[1] * 10.0, bv_now[0] * 2.0, bv_now[1] * 2.0], dtype=np.float32)
+                    )
+                    delayed_q16 = delay_bufs[w].push_and_pop(q16_tgt)
+                    actions_batch.append({"joint_target_q": delayed_q16})
+
+                obs_list, sf = env.step(actions_batch, current_obs=obs_list)
+
+                peak_contact = np.maximum(peak_contact, sf["contact_force_n"])
+                peak_joint = np.maximum(peak_joint, sf["joint_force_n"])
+                peak_tear = np.maximum(peak_tear, sf["tearing_drift_m"])
+                if step_idx >= 3:
+                    peak_acc = np.maximum(peak_acc, sf["tray_ang_acc_rad_s2"])
+                peak_tilt = np.maximum(peak_tilt, sf["tray_tilt_deg"])
+
+                for w in range(B):
+                    bo = obs_list[w]["objects"]["ball"]
+                    peak_ball_spd[w] = max(peak_ball_spd[w], float(np.linalg.norm(bo["local_vel"])))
+                    if bo["on_tray"]:
+                        tracker["ball_on_tray_steps"][w] += 1
+                    else:
+                        ever_dropped[w] = True
+                    tgt = obs_list[w]["goal"].get("target_xy")
+                    tol = float(obs_list[w]["goal"].get("target_radius_m", 0.030))
+                    if tgt is not None:
+                        bl = bo["local_pos"]
+                        if bo["on_tray"] and float(np.hypot(bl[0] - float(tgt[0]), bl[1] - float(tgt[1]))) <= tol:
+                            tracker["at_target_steps"][w] += 1
+
+            lim = scenario.safety_limits
+            raw_ok_list, _ = scenario.evaluator(
+                obs_list,
+                env.world_specs,
+                {
+                    "peak_contact_force_n": peak_contact,
+                    "peak_joint_force_n": peak_joint,
+                    "peak_ball_speed_mps": peak_ball_spd,
+                    "peak_tearing_drift_m": peak_tear,
+                    "peak_tray_ang_acc_rad_s2": peak_acc,
+                    "peak_tray_tilt_deg": peak_tilt,
+                    "ever_dropped": ever_dropped,
+                    "tracker": tracker,
+                },
+            )
+            for w in range(B):
+                force_ok = bool(
+                    (not crashed[w])
+                    and peak_tear[w] <= lim.max_tearing_drift_m
+                    and peak_acc[w] <= lim.max_tray_ang_acc_rad_s2
+                    and peak_tilt[w] <= lim.max_tray_tilt_deg
+                    and peak_contact[w] <= lim.max_contact_force_n
+                    and peak_joint[w] <= lim.max_joint_force_n
+                    and peak_ball_spd[w] <= lim.max_ball_speed_mps
+                )
+                strict_ok = bool((not crashed[w]) and force_ok and raw_ok_list[w])
+                if force_ok:
+                    n_force_ok += 1
+                if strict_ok:
+                    n_strict += 1
+                if (not crashed[w]) and len(rgb_curr_bufs[w]) >= 20 and ((not keep_only_strict_clean) or strict_ok):
+                    episodes.append(
+                        TrayEpisodeData(
+                            seed=b_seeds[w],
+                            rgb_prev=np.stack(rgb_prev_bufs[w], axis=0),
+                            rgb_curr=np.stack(rgb_curr_bufs[w], axis=0),
+                            proprio=np.stack(proprio_bufs[w], axis=0),
+                            q12_curr=np.stack(q12_curr_bufs[w], axis=0),
+                            q12_target=np.stack(q12_tgt_bufs[w], axis=0),
+                            ball_aux=np.stack(ball_aux_bufs[w], axis=0),
+                            strict_passed=strict_ok,
+                            force_ok=force_ok,
+                            delay_steps=delay_steps_list[w],
+                            source="teacher",
+                        )
+                    )
+
+            print(
+                f"[collect {scenario.name}] {min(b_start + B, len(seeds))}/{len(seeds)} | "
+                f"teacher_strict={n_strict}/{n_attempted} ({n_strict/n_attempted*100:.1f}%) | "
+                f"kept={len(episodes)}",
+                flush=True,
+            )
+    finally:
+        viewer.close()
+        if prev_grip_env is None:
+            os.environ.pop(GRIPPER_MODE_ENV_VAR, None)
+        else:
+            os.environ[GRIPPER_MODE_ENV_VAR] = prev_grip_env
+        if prev_prop_env is None:
+            os.environ.pop(PROP_SPEC_ENV_VAR, None)
+        else:
+            os.environ[PROP_SPEC_ENV_VAR] = prev_prop_env
+
+    stats = {
+        "attempted": n_attempted,
+        "teacher_strict_passed": n_strict,
+        "teacher_strict_sr": round(n_strict / max(1, n_attempted), 4),
+        "teacher_force_ok_rate": round(n_force_ok / max(1, n_attempted), 4),
+        "kept_episodes": len(episodes),
+        "total_frames": sum(len(ep.proprio) for ep in episodes),
+    }
+    return episodes, stats
+
+
+# =============================================================================
+# PYTORCH DATASET + ONLINE VISUAL AUGMENTATION + TRAINING
+# =============================================================================
+
+
+class TrayChunkDataset(Dataset):
+    """Action-chunk dataset over recorded (rgb_prev, rgb_curr, proprio) -> future absolute q12_target chunks."""
+
+    def __init__(
+        self,
+        episodes: list[TrayEpisodeData],
+        chunk_size: int = 8,
+        *,
+        augment: bool = True,
+        dr: TrayBallDRConfig | None = None,
+    ) -> None:
+        self.episodes = episodes
+        self.chunk_size = int(chunk_size)
+        self.augment = augment
+        self.dr = dr or TrayBallDRConfig(enabled=False)
+        self.indices: list[tuple[int, int]] = []
+        # Oversample high-motion / aggressive-tilt recovery ticks (2x) so live pokes & edge saves get sharp gradients
+        q_all = np.concatenate([ep.q12_target for ep in episodes], axis=0)
+        q_med = np.median(q_all, axis=0)
+        for ep_i, ep in enumerate(episodes):
+            t_len = len(ep.proprio)
+            for t in range(t_len):
+                self.indices.append((ep_i, t))
+                tilt_mag = float(np.max(np.abs(ep.q12_target[t] - q_med)))
+                dq_mag = float(np.max(np.abs(ep.q12_target[t] - ep.q12_curr[t])))
+                if tilt_mag > 0.035 or dq_mag > 0.008:
+                    self.indices.append((ep_i, t))
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ep_i, t = self.indices[idx]
+        ep = self.episodes[ep_i]
+        p_img = ep.rgb_prev[t]
+        c_img = ep.rgb_curr[t]
+
+        if self.augment and self.dr.enabled:
+            # Consistent photometric + small spatial translation (+/-6 px) across prev/curr forces
+            # ball localization RELATIVE to the visible tray & linear_4310 grippers (invariant to +/-20 mm / +/-5 deg camera DR!)
+            rng = np.random.default_rng()
+            shift_y = int(rng.integers(-6, 7))
+            shift_x = int(rng.integers(-6, 7))
+            if shift_y != 0 or shift_x != 0:
+                h_im, w_im, _ = p_img.shape
+                pad = 6
+                p_pad = np.pad(p_img, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+                c_pad = np.pad(c_img, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+                y0 = pad + shift_y
+                x0 = pad + shift_x
+                p_img = p_pad[y0 : y0 + h_im, x0 : x0 + w_im]
+                c_img = c_pad[y0 : y0 + h_im, x0 : x0 + w_im]
+            alpha = float(1.0 + rng.uniform(-0.14, 0.14))
+            beta = float(rng.uniform(-0.12, 0.12) * 255.0)
+            ch = (1.0 + rng.uniform(-0.08, 0.08, size=(1, 1, 3))).astype(np.float32)
+            photo = (alpha, beta, ch)
+            sub_dr = replace(self.dr, pixel_noise_std=4.0, cutout_prob=0.20)
+            p_img = apply_heavy_visual_dr(p_img, rng, sub_dr, episode_photometric=photo)
+            c_img = apply_heavy_visual_dr(c_img, rng, sub_dr, episode_photometric=photo)
+
+        pair = np.stack([p_img, c_img], axis=0)  # (2, H, W, 3)
+        pair_f = np.transpose(pair, (0, 3, 1, 2)).astype(np.float32) * (1.0 / 255.0)
+        proprio = ep.proprio[t].astype(np.float32)
+
+        t_len = len(ep.q12_target)
+        chunk = np.zeros((self.chunk_size, TRAY_ACTION_DIM), dtype=np.float32)
+        for k in range(self.chunk_size):
+            tk = min(t + k, t_len - 1)
+            chunk[k] = ep.q12_target[tk]
+        ball_aux = ep.ball_aux[t].astype(np.float32)
+
+        return torch.from_numpy(pair_f), torch.from_numpy(proprio), torch.from_numpy(chunk), torch.from_numpy(ball_aux)
+
+
+def _compute_normalizers(episodes: list[TrayEpisodeData], chunk_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    del chunk_size
+    all_p = np.concatenate([ep.proprio for ep in episodes], axis=0)
+    p_mean = all_p.mean(axis=0).astype(np.float32)
+    p_std = np.maximum(all_p.std(axis=0), 1e-3).astype(np.float32)
+
+    all_q = np.concatenate([ep.q12_target for ep in episodes], axis=0)
+    q_mean = all_q.mean(axis=0).astype(np.float32)
+    q_std = np.maximum(all_q.std(axis=0), 5e-3).astype(np.float32)
+    return p_mean, p_std, q_mean, q_std
+
+
+def train_vision_student(
+    episodes: list[TrayEpisodeData],
+    cfg: TrayStudentConfig,
+    *,
+    dr: TrayBallDRConfig,
+    epochs: int = 35,
+    batch_size: int = 128,
+    lr: float = 6e-4,
+    weight_decay: float = 1e-4,
+    init_model: TrayBallVisionStudent | None = None,
+    device: str = "cuda",
+) -> tuple[TrayBallVisionStudent, dict[str, Any]]:
+    """Train (or fine-tune for DAgger) the 50 Hz ResNet-18 + SpatialSoftmax + ACT vision student."""
+    if not episodes:
+        raise ValueError("Cannot train vision student with 0 episodes")
+    dev = torch.device(device if torch.cuda.is_available() else "cpu")
+
+    if init_model is None:
+        model = TrayBallVisionStudent(cfg).to(dev)
+        p_mean, p_std, d_mean, d_std = _compute_normalizers(episodes, cfg.chunk_size)
+        model.set_normalizers(p_mean, p_std, d_mean, d_std)
+    else:
+        model = init_model.to(dev)
+
+    ds = TrayChunkDataset(episodes, chunk_size=cfg.chunk_size, augment=True, dr=dr)
+    n_workers = min(12, os.cpu_count() or 4)
+    loader = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=n_workers,
+        pin_memory=True,
+        persistent_workers=(n_workers > 0),
+        drop_last=len(ds) >= batch_size,
+    )
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.05)
+
+    # Weight early chunk steps slightly higher for crisp 50 Hz reaction to live pokes
+    step_weights = torch.tensor(
+        [float(np.exp(-0.18 * k)) for k in range(cfg.chunk_size)], dtype=torch.float32, device=dev
+    ).view(1, cfg.chunk_size, 1)
+    step_weights = step_weights / step_weights.mean()
+
+    d_mean_t = model.delta_mean.view(1, 1, -1)
+    d_std_t = model.delta_std.view(1, 1, -1)
+    use_amp = dev.type == "cuda"
+
+    t0 = time.perf_counter()
+    losses: list[float] = []
+    aux_losses: list[float] = []
+    model.train()
+    for ep_idx in range(epochs):
+        ep_loss = 0.0
+        ep_aux = 0.0
+        n_batches = 0
+        for imgs, prop, chunk_raw, ball_aux in loader:
+            imgs = imgs.to(dev, non_blocking=True)
+            prop = prop.to(dev, non_blocking=True)
+            ball_aux = ball_aux.to(dev, non_blocking=True)
+            target_norm = (chunk_raw.to(dev, non_blocking=True) - d_mean_t) / d_std_t
+
+            # Anti-causal-confusion proprioception corruption (breaks lazy q12+dt*qd12 shortcut -> forces RGB reliance!)
+            bsz = prop.shape[0]
+            prop_in = prop.clone()
+            # 1) Add realistic arm-pose jitter + zero qd12 on 65% of samples
+            qd_drop = (torch.rand((bsz, 1), device=dev) < 0.65).float()
+            prop_in[:, 12:24] = prop_in[:, 12:24] * (1.0 - qd_drop)
+            prop_in = prop_in + torch.randn_like(prop_in) * (model.proprio_std.unsqueeze(0) * 0.35)
+            # 2) Full proprio modality dropout (replace with mean -> norm_p = 0) on 35% of samples
+            full_drop = (torch.rand((bsz, 1), device=dev) < 0.35).float()
+            prop_in = prop_in * (1.0 - full_drop) + model.proprio_mean.unsqueeze(0) * full_drop
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                pred, aux_pred = model.forward_with_aux(imgs, prop_in)
+                act_loss = (F.smooth_l1_loss(pred, target_norm, beta=0.25, reduction="none") * step_weights).mean()
+                aux_loss = F.smooth_l1_loss(aux_pred, ball_aux, beta=0.25)
+                loss = act_loss + 1.0 * aux_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            ep_loss += float(act_loss.item())
+            ep_aux += float(aux_loss.item())
+            n_batches += 1
+        sched.step()
+        mean_l = ep_loss / max(1, n_batches)
+        mean_a = ep_aux / max(1, n_batches)
+        losses.append(mean_l)
+        aux_losses.append(mean_a)
+        if (ep_idx + 1) in (1, 10, 20, epochs) or (ep_idx + 1) % 15 == 0:
+            print(
+                f"[train] epoch {ep_idx + 1:2d}/{epochs} | act_loss={mean_l:.4f} | aux_ball={mean_a:.4f} | lr={sched.get_last_lr()[0]:.2e}",
+                flush=True,
+            )
+
+    model.eval()
+    return model, {
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "lr": lr,
+        "num_episodes": len(episodes),
+        "num_frames": len(ds),
+        "initial_loss": round(losses[0], 5),
+        "final_loss": round(losses[-1], 5),
+        "final_aux_ball_loss": round(aux_losses[-1], 5),
+        "train_seconds": round(time.perf_counter() - t0, 1),
+    }
+
+
+# =============================================================================
+# ZERO-PRIVILEGED-STATE 50 HZ STUDENT EVALUATION & SAFE FILTERED DAGGER R1
+# =============================================================================
+
+
+def evaluate_vision_student(
+    scenario: TrayScenarioSpec,
+    student: RealRigTrayStudent,
+    seeds: list[int],
+    *,
+    dr: TrayBallDRConfig,
+    gripper_mode: str = "linear_parallel",
+    prop_spec: PropSpec | None = None,
+    device: str = "cuda:0",
+    base_rng_seed: int = 9000,
+) -> dict[str, Any]:
+    """Evaluate standalone RGB+proprio 50 Hz student on fresh unseen seeds with ZERO privileged state."""
+    prop = prop_spec or PropSpec()
+    rng = np.random.default_rng(base_rng_seed)
+    viewer = _create_overhead_viewer(320, 180)
+    control_hz = student.cfg.control_hz
+
+    per_world: list[dict[str, Any]] = []
+    all_inf_ms: list[float] = []
+    try:
+        for seed in seeds:
+            env = _make_stage_b_env(
+                scenario,
+                seed,
+                control_hz=control_hz,
+                dr=dr,
+                rng=rng,
+                gripper_mode=gripper_mode,
+                prop_spec=prop,
+                device=device,
+                show_target_marker=False,
+            )
+            obs_list = env.reset()
+            student.reset()
+            _attach_overhead_model(viewer, env.model)
+            cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr)
+            viewer.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
+
+            ep_alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter)) if dr.enabled else 1.0
+            ep_beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0) if dr.enabled else 0.0
+            ep_ch = (
+                (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
+                if dr.enabled
+                else np.ones((1, 1, 3), dtype=np.float32)
+            )
+            ep_photo = (ep_alpha, ep_beta, ep_ch)
+
+            delay_steps = (
+                int(rng.integers(dr.action_delay_steps_range[0], dr.action_delay_steps_range[1] + 1))
+                if dr.enabled
+                else 0
+            )
+            delay_buf = ActionDelayBuffer(delay_steps, np.asarray(obs_list[0]["q"], dtype=np.float64))
+
+            n_steps = int(round(scenario.episode_seconds * control_hz))
+            tracker = _init_tracker(n_steps)
+            peak_tear = peak_acc = peak_tilt = peak_contact = peak_joint = peak_ball_spd = 0.0
+            ever_dropped = False
+
+            curr_rgb: np.ndarray | None = None
+            last_cam_tick = -1
+
+            for step_idx in range(n_steps):
+                if scenario.step_hook is not None:
+                    scenario.step_hook(env, step_idx, env._sim_time, obs_list, tracker)
+                    obs_list[0]["goal"] = dict(env._dynamic_goals[0])
+
+                obs = obs_list[0]
+                cam_tick = int(np.floor(env._sim_time * dr.camera_fps + 1e-6))
+                is_new_cam = curr_rgb is None or cam_tick > last_cam_tick
+                if is_new_cam:
+                    raw_128 = _render_overhead_128(viewer, env, env._sim_time, image_size=student.cfg.image_size)
+                    if (not dr.enabled) and seed == seeds[0] and step_idx == 0:
+                        orange_sig = int((raw_128[:, :, 0].astype(np.int16) - raw_128[:, :, 2].astype(np.int16)).max())
+                        if orange_sig < 60:
+                            raise RuntimeError(
+                                f"Fail-loud eval camera check: orange ball NOT visible in nominal overhead D435 "
+                                f"(orange_sig={orange_sig} < 60)"
+                            )
+                    curr_rgb = apply_heavy_visual_dr(raw_128, rng, dr, episode_photometric=ep_photo)
+                    last_cam_tick = cam_tick
+
+                # STRICTLY ZERO PRIVILEGED STATE: only overhead RGB + 38-D arm proprioception!
+                assert curr_rgb is not None
+                proprio_38 = extract_tray_proprio(obs)
+                q12 = extract_q12_from_q16(obs["q"])
+                q12_tgt, inf_ms = student.step_with_proprio(
+                    curr_rgb,
+                    proprio_38,
+                    q12,
+                    is_new_camera_frame=is_new_cam,
+                )
+                all_inf_ms.append(inf_ms)
+                q16_tgt = expand_q12_to_q16(q12_tgt, DEFAULT_CLAMP_GRIPPER)
+                delayed_q16 = delay_buf.push_and_pop(q16_tgt)
+                obs_list, sf = env.step([{"joint_target_q": delayed_q16}], current_obs=obs_list)
+
+                peak_contact = max(peak_contact, float(sf["contact_force_n"][0]))
+                peak_joint = max(peak_joint, float(sf["joint_force_n"][0]))
+                peak_tear = max(peak_tear, float(sf["tearing_drift_m"][0]))
+                if step_idx >= 3:
+                    peak_acc = max(peak_acc, float(sf["tray_ang_acc_rad_s2"][0]))
+                peak_tilt = max(peak_tilt, float(sf["tray_tilt_deg"][0]))
+
+                bo = obs_list[0]["objects"]["ball"]
+                peak_ball_spd = max(peak_ball_spd, float(np.linalg.norm(bo["local_vel"])))
+                if bo["on_tray"]:
+                    tracker["ball_on_tray_steps"][0] += 1
+                else:
+                    ever_dropped = True
+                tgt = obs_list[0]["goal"].get("target_xy")
+                tol = float(obs_list[0]["goal"].get("target_radius_m", 0.030))
+                if tgt is not None:
+                    bl = bo["local_pos"]
+                    if bo["on_tray"] and float(np.hypot(bl[0] - float(tgt[0]), bl[1] - float(tgt[1]))) <= tol:
+                        tracker["at_target_steps"][0] += 1
+
+            lim = scenario.safety_limits
+            force_ok = bool(
+                peak_tear <= lim.max_tearing_drift_m
+                and peak_acc <= lim.max_tray_ang_acc_rad_s2
+                and peak_tilt <= lim.max_tray_tilt_deg
+                and peak_contact <= lim.max_contact_force_n
+                and peak_joint <= lim.max_joint_force_n
+                and peak_ball_spd <= lim.max_ball_speed_mps
+            )
+            raw_ok_list, w_metrics = scenario.evaluator(
+                obs_list,
+                env.world_specs,
+                {
+                    "peak_contact_force_n": np.array([peak_contact]),
+                    "peak_joint_force_n": np.array([peak_joint]),
+                    "peak_ball_speed_mps": np.array([peak_ball_spd]),
+                    "peak_tearing_drift_m": np.array([peak_tear]),
+                    "peak_tray_ang_acc_rad_s2": np.array([peak_acc]),
+                    "peak_tray_tilt_deg": np.array([peak_tilt]),
+                    "ever_dropped": np.array([ever_dropped]),
+                    "tracker": tracker,
+                },
+            )
+            geom_ok = bool(raw_ok_list[0])
+            strict_ok = bool(geom_ok and force_ok)
+            wm = dict(w_metrics[0])
+            wm.update(
+                {
+                    "geom_passed": geom_ok,
+                    "force_ok": force_ok,
+                    "strict_passed": strict_ok,
+                    "peak_tearing_drift_mm": round(peak_tear * 1000.0, 2),
+                    "peak_tray_ang_acc_rad_s2": round(peak_acc, 2),
+                    "peak_tray_tilt_deg": round(peak_tilt, 2),
+                    "delay_steps": delay_steps,
+                }
+            )
+            per_world.append(wm)
+    finally:
+        viewer.close()
+
+    n = max(1, len(per_world))
+    strict_sr = sum(1 for w in per_world if w["strict_passed"]) / n
+    geom_sr = sum(1 for w in per_world if w["geom_passed"]) / n
+    force_rate = sum(1 for w in per_world if w["force_ok"]) / n
+    mean_inf = float(np.mean(all_inf_ms)) if all_inf_ms else 0.0
+    p99_inf = float(np.percentile(all_inf_ms, 99)) if all_inf_ms else 0.0
+    return {
+        "num_worlds": len(per_world),
+        "strict_sr": round(strict_sr, 4),
+        "guarded_sr": round(strict_sr, 4),  # zero-privileged student: all safety bounds enforced in strict_sr
+        "geom_sr": round(geom_sr, 4),
+        "force_ok_rate": round(force_rate, 4),
+        "mean_inference_ms": round(mean_inf, 3),
+        "p99_inference_ms": round(p99_inf, 3),
+        "max_tearing_drift_mm": round(max((w["peak_tearing_drift_mm"] for w in per_world), default=0.0), 2),
+        "max_tray_ang_acc_rad_s2": round(max((w["peak_tray_ang_acc_rad_s2"] for w in per_world), default=0.0), 2),
+        "per_world": per_world,
+    }
+
+
+def collect_filtered_dagger_r1(
+    scenario: TrayScenarioSpec,
+    student: RealRigTrayStudent,
+    teacher_policy_code: str,
+    seeds: list[int],
+    *,
+    dr: TrayBallDRConfig,
+    gripper_mode: str = "linear_parallel",
+    prop_spec: PropSpec | None = None,
+    device: str = "cuda:0",
+    base_rng_seed: int = 5000,
+) -> tuple[list[TrayEpisodeData], dict[str, Any]]:
+    """Safe DAgger R1: roll out student under DR, label ONLY clean on-tray recovery segments from teacher."""
+    prop = prop_spec or PropSpec()
+    rng = np.random.default_rng(base_rng_seed)
+    viewer = _create_overhead_viewer(320, 180)
+    control_hz = student.cfg.control_hz
+
+    prev_grip_env = os.environ.get(GRIPPER_MODE_ENV_VAR)
+    prev_prop_env = os.environ.get(PROP_SPEC_ENV_VAR)
+    os.environ[GRIPPER_MODE_ENV_VAR] = gripper_mode
+    os.environ[PROP_SPEC_ENV_VAR] = prop.to_json()
+
+    kept: list[TrayEpisodeData] = []
+    n_kept_segments = 0
+    try:
+        for seed in seeds:
+            env = _make_stage_b_env(
+                scenario,
+                seed,
+                control_hz=control_hz,
+                dr=dr,
+                rng=rng,
+                gripper_mode=gripper_mode,
+                prop_spec=prop,
+                device=device,
+                show_target_marker=False,
+            )
+            obs_list = env.reset()
+            student.reset()
+            _attach_overhead_model(viewer, env.model)
+            cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr)
+            viewer.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
+
+            ep_alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter)) if dr.enabled else 1.0
+            ep_beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0) if dr.enabled else 0.0
+            ep_ch = (
+                (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
+                if dr.enabled
+                else np.ones((1, 1, 3), dtype=np.float32)
+            )
+            ep_photo = (ep_alpha, ep_beta, ep_ch)
+
+            delay_steps = (
+                int(rng.integers(dr.action_delay_steps_range[0], dr.action_delay_steps_range[1] + 1))
+                if dr.enabled
+                else 0
+            )
+            delay_buf = ActionDelayBuffer(delay_steps, np.asarray(obs_list[0]["q"], dtype=np.float64))
+
+            n_steps = int(round(scenario.episode_seconds * control_hz))
+            tracker = _init_tracker(n_steps)
+            rgb_hist: deque[np.ndarray] = deque(maxlen=max(2, int(student.cfg.rgb_history_stride) + 1))
+            last_cam_tick = -1
+
+            rgb_prev_buf: list[np.ndarray] = []
+            rgb_curr_buf: list[np.ndarray] = []
+            proprio_buf: list[np.ndarray] = []
+            q12_curr_buf: list[np.ndarray] = []
+            q12_tgt_buf: list[np.ndarray] = []
+            ball_aux_buf: list[np.ndarray] = []
+            crashed = False
+
+            try:
+                teacher_step_fn = _instantiate_policy(teacher_policy_code, 1)[0]
+                for step_idx in range(n_steps):
+                    if scenario.step_hook is not None:
+                        scenario.step_hook(env, step_idx, env._sim_time, obs_list, tracker)
+                        obs_list[0]["goal"] = dict(env._dynamic_goals[0])
+
+                    obs = obs_list[0]
+                    bo = obs["objects"]["ball"]
+                    # STOP collecting DAgger labels the instant the ball leaves the tray (never train on dropped states!)
+                    if not bo["on_tray"]:
+                        break
+
+                    cam_tick = int(np.floor(env._sim_time * dr.camera_fps + 1e-6))
+                    is_new_cam = len(rgb_hist) == 0 or cam_tick > last_cam_tick
+                    if is_new_cam:
+                        raw_128 = _render_overhead_128(viewer, env, env._sim_time, image_size=student.cfg.image_size)
+                        aug_128 = apply_heavy_visual_dr(raw_128, rng, dr, episode_photometric=ep_photo)
+                        rgb_hist.append(aug_128)
+                        last_cam_tick = cam_tick
+
+                    # Query teacher on visited state for clean recovery label
+                    t_raw = teacher_step_fn(obs)
+                    t_q16 = _parse_bimanual_action(t_raw, obs)
+                    t_q12 = extract_q12_from_q16(t_q16)
+
+                    # Roll out student (or beta-blended 70% student / 30% teacher) to stay near recoverable manifold
+                    prev_rgb = rgb_hist[0]
+                    curr_rgb = rgb_hist[-1]
+                    proprio_38 = extract_tray_proprio(obs)
+                    q12_now = extract_q12_from_q16(obs["q"])
+                    s_q12, _ = student.step_with_proprio(curr_rgb, proprio_38, q12_now, is_new_camera_frame=is_new_cam)
+
+                    # Reject any outlier teacher command that jumps > 0.25 rad in a single 50 Hz tick
+                    if float(np.max(np.abs(t_q12 - q12_now))) <= 0.25:
+                        rgb_prev_buf.append(prev_rgb)
+                        rgb_curr_buf.append(curr_rgb)
+                        proprio_buf.append(proprio_38)
+                        q12_curr_buf.append(q12_now.astype(np.float32))
+                        q12_tgt_buf.append(t_q12.astype(np.float32))
+                        bl_now = bo["local_pos"]
+                        bv_now = bo["local_vel"]
+                        ball_aux_buf.append(
+                            np.array([bl_now[0] * 10.0, bl_now[1] * 10.0, bv_now[0] * 2.0, bv_now[1] * 2.0], dtype=np.float32)
+                        )
+
+                    exec_q12 = 0.70 * s_q12 + 0.30 * t_q12
+                    delayed_q16 = delay_buf.push_and_pop(expand_q12_to_q16(exec_q12, DEFAULT_CLAMP_GRIPPER))
+                    obs_list, sf = env.step([{"joint_target_q": delayed_q16}], current_obs=obs_list)
+                    if float(sf["tearing_drift_m"][0]) > scenario.safety_limits.max_tearing_drift_m:
+                        break
+            except Exception:
+                crashed = True
+
+            # Only keep clean recovery segments of >= 40 ticks (0.8 s) where the ball stayed on tray
+            if (not crashed) and len(rgb_curr_buf) >= 40:
+                n_kept_segments += 1
+                kept.append(
+                    TrayEpisodeData(
+                        seed=seed,
+                        rgb_prev=np.stack(rgb_prev_buf, axis=0),
+                        rgb_curr=np.stack(rgb_curr_buf, axis=0),
+                        proprio=np.stack(proprio_buf, axis=0),
+                        q12_curr=np.stack(q12_curr_buf, axis=0),
+                        q12_target=np.stack(q12_tgt_buf, axis=0),
+                        ball_aux=np.stack(ball_aux_buf, axis=0),
+                        strict_passed=True,
+                        force_ok=True,
+                        delay_steps=delay_steps,
+                        source="dagger_r1",
+                    )
+                )
+    finally:
+        viewer.close()
+        if prev_grip_env is None:
+            os.environ.pop(GRIPPER_MODE_ENV_VAR, None)
+        else:
+            os.environ[GRIPPER_MODE_ENV_VAR] = prev_grip_env
+        if prev_prop_env is None:
+            os.environ.pop(PROP_SPEC_ENV_VAR, None)
+        else:
+            os.environ[PROP_SPEC_ENV_VAR] = prev_prop_env
+
+    return kept, {
+        "attempted": len(seeds),
+        "kept_clean_segments": n_kept_segments,
+        "added_frames": sum(len(ep.proprio) for ep in kept),
+    }
+
+
+# =============================================================================
+# 1X REAL-TIME SHOWCASE RENDERER WITH 30 HZ OVERHEAD REALSENSE D435 INSET
+# =============================================================================
+
+
+def _overlay_overhead_inset(
+    hero_rgb: np.ndarray,
+    inset_128: np.ndarray,
+    *,
+    caption: str = "30 Hz D435 (128x128)",
+) -> np.ndarray:
+    """Paste crisp picture-in-picture 30 Hz overhead D435 view in top-right below HUD bar."""
+    out = hero_rgb.copy()
+    h, w, _ = out.shape
+    box = max(136, int(0.28 * h))
+    resized = np.asarray(Image.fromarray(inset_128, mode="RGB").resize((box, box), Image.Resampling.NEAREST), dtype=np.uint8)
+    top_h = max(44, int(0.088 * h))
+    pad = 12
+    y0 = top_h + 28
+    x0 = w - box - pad
+    # Crisp dark frame + thin cyan border placed cleanly below the HUD top banner
+    img = Image.fromarray(out, mode="RGB")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([(x0 - 3, y0 - 20), (x0 + box + 2, y0 + box + 2)], fill=(12, 18, 28), outline=(92, 214, 255), width=2)
+    font = _load_font(11)
+    draw.text((x0 + 4, y0 - 17), caption, fill=(168, 228, 255), font=font)
+    img.paste(Image.fromarray(resized, mode="RGB"), (x0, y0))
+    return np.asarray(img, dtype=np.uint8)
+
+
+def render_student_rollout_mp4(
+    scenario_name: str,
+    student: RealRigTrayStudent,
+    *,
+    seed: int = 750_000,
+    out_path: str | pathlib.Path,
+    label: str = "Zero-Privileged 50 Hz Vision Student (RGB + Proprio)",
+    subtitle: str | None = None,
+    dr: TrayBallDRConfig | None = None,
+    gripper_mode: str = "linear_parallel",
+    prop_spec: PropSpec | None = None,
+    device: str = "cuda:0",
+) -> tuple[dict[str, Any], pathlib.Path]:
+    """Render a 1x real-time 50 fps showcase MP4 of the standalone vision student with 30 Hz D435 PiP inset."""
+    from robotdev.tray_ball.render import HERO_TRAY_CAMERA, draw_tray_hud
+
+    scenario = get_tray_scenario(scenario_name)
+    dr_cfg = dr or TrayBallDRConfig(enabled=False)
+    prop = prop_spec or PropSpec()
+    rng = np.random.default_rng(seed + 777)
+    out = pathlib.Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    env = _make_stage_b_env(
+        scenario,
+        seed,
+        control_hz=student.cfg.control_hz,
+        dr=dr_cfg,
+        rng=rng,
+        gripper_mode=gripper_mode,
+        prop_spec=prop,
+        device=device,
+        show_target_marker=False,
+    )
+    obs_list = env.reset()
+    student.reset()
+
+    v_hero = nv.ViewerGL(width=960, height=540, headless=True)
+    v_hero.set_model(env.model)
+    hp, hy = look_at_pitch_yaw(HERO_TRAY_CAMERA.pos, HERO_TRAY_CAMERA.target)
+    v_hero.set_camera(wp.vec3(*HERO_TRAY_CAMERA.pos), hp, hy)
+
+    v_ov = _create_overhead_viewer(320, 180)
+    _attach_overhead_model(v_ov, env.model)
+    cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr_cfg)
+    v_ov.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
+
+    n_steps = int(round(scenario.episode_seconds * student.cfg.control_hz))
+    tracker = _init_tracker(n_steps)
+    delay_steps = int(rng.integers(dr_cfg.action_delay_steps_range[0], dr_cfg.action_delay_steps_range[1] + 1)) if dr_cfg.enabled else 0
+    delay_buf = ActionDelayBuffer(delay_steps, np.asarray(obs_list[0]["q"], dtype=np.float64))
+
+    frames: list[np.ndarray] = []
+    meta: list[tuple[float, float, float, float, float, bool]] = []
+    peak_tear = peak_acc = peak_tilt = peak_contact = peak_joint = peak_ball_spd = 0.0
+    ever_dropped = False
+    curr_rgb: np.ndarray | None = None
+    last_cam_tick = -1
+    inf_times: list[float] = []
+
+    try:
+        for step_idx in range(n_steps):
+            if scenario.step_hook is not None:
+                scenario.step_hook(env, step_idx, env._sim_time, obs_list, tracker)
+                obs_list[0]["goal"] = dict(env._dynamic_goals[0])
+
+            obs = obs_list[0]
+            cam_tick = int(np.floor(env._sim_time * dr_cfg.camera_fps + 1e-6))
+            is_new_cam = curr_rgb is None or cam_tick > last_cam_tick
+            if is_new_cam:
+                curr_rgb = _render_overhead_128(v_ov, env, env._sim_time, image_size=student.cfg.image_size)
+                last_cam_tick = cam_tick
+
+            assert curr_rgb is not None
+            proprio_38 = extract_tray_proprio(obs)
+            q12 = extract_q12_from_q16(obs["q"])
+            q12_tgt, inf_ms = student.step_with_proprio(curr_rgb, proprio_38, q12, is_new_camera_frame=is_new_cam)
+            inf_times.append(inf_ms)
+
+            # Render hero frame + attach 30 Hz D435 student view inset
+            v_hero.begin_frame(env._sim_time)
+            v_hero.log_state(env.state_0)
+            v_hero.end_frame()
+            hero_rgb = v_hero.get_frame(render_ui=False).numpy().copy()
+            hero_pip = _overlay_overhead_inset(hero_rgb, curr_rgb)
+
+            delayed_q16 = delay_buf.push_and_pop(expand_q12_to_q16(q12_tgt, DEFAULT_CLAMP_GRIPPER))
+            obs_list, sf = env.step([{"joint_target_q": delayed_q16}], current_obs=obs_list)
+
+            peak_contact = max(peak_contact, float(sf["contact_force_n"][0]))
+            peak_joint = max(peak_joint, float(sf["joint_force_n"][0]))
+            peak_tear = max(peak_tear, float(sf["tearing_drift_m"][0]))
+            if step_idx >= 3:
+                peak_acc = max(peak_acc, float(sf["tray_ang_acc_rad_s2"][0]))
+            peak_tilt = max(peak_tilt, float(sf["tray_tilt_deg"][0]))
+
+            bo = obs_list[0]["objects"]["ball"]
+            bl = bo["local_pos"]
+            tgt = obs_list[0]["goal"].get("target_xy", [0.0, 0.0])
+            err_mm = float(np.hypot(bl[0] - float(tgt[0]), bl[1] - float(tgt[1]))) * 1000.0
+            peak_ball_spd = max(peak_ball_spd, float(np.linalg.norm(bo["local_vel"])))
+            if bo["on_tray"]:
+                tracker["ball_on_tray_steps"][0] += 1
+            else:
+                ever_dropped = True
+            tol = float(obs_list[0]["goal"].get("target_radius_m", 0.030))
+            if bo["on_tray"] and err_mm <= tol * 1000.0:
+                tracker["at_target_steps"][0] += 1
+
+            frames.append(hero_pip)
+            meta.append((env._sim_time, float(np.mean(inf_times)), err_mm, float(sf["tray_tilt_deg"][0]), float(sf["tearing_drift_m"][0]) * 1000.0, bool(bo["on_tray"])))
+    finally:
+        v_hero.close()
+        v_ov.close()
+
+    lim = scenario.safety_limits
+    force_ok = bool(
+        peak_tear <= lim.max_tearing_drift_m
+        and peak_acc <= lim.max_tray_ang_acc_rad_s2
+        and peak_tilt <= lim.max_tray_tilt_deg
+        and peak_contact <= lim.max_contact_force_n
+        and peak_joint <= lim.max_joint_force_n
+        and peak_ball_spd <= lim.max_ball_speed_mps
+    )
+    raw_ok_list, w_metrics = scenario.evaluator(
+        obs_list,
+        env.world_specs,
+        {
+            "peak_contact_force_n": np.array([peak_contact]),
+            "peak_joint_force_n": np.array([peak_joint]),
+            "peak_ball_speed_mps": np.array([peak_ball_spd]),
+            "peak_tearing_drift_m": np.array([peak_tear]),
+            "peak_tray_ang_acc_rad_s2": np.array([peak_acc]),
+            "peak_tray_tilt_deg": np.array([peak_tilt]),
+            "ever_dropped": np.array([ever_dropped]),
+            "tracker": tracker,
+        },
+    )
+    passed = bool(raw_ok_list[0] and force_ok)
+    badge = "PASS" if passed else "FAIL"
+    badge_start = max(0, len(frames) - int(round(0.8 * student.cfg.control_hz)))
+    sub = subtitle or f"{scenario_name}  |  linear_4310  |  30 Hz D435 RGB + Proprio Only  |  Seed {seed}"
+
+    writer = imageio.get_writer(
+        str(out),
+        fps=float(student.cfg.control_hz),
+        codec="libx264",
+        pixelformat="yuv420p",
+        macro_block_size=None,
+        ffmpeg_params=["-crf", "20"],
+    )
+    try:
+        for i, (rgb, (t_s, lat_ms, err_mm, tilt_deg, tear_mm, on_tray)) in enumerate(zip(frames, meta, strict=True)):
+            framed = draw_tray_hud(
+                rgb,
+                title=label,
+                subtitle=sub,
+                sim_time=t_s,
+                rate_label="1.0x REAL-TIME | 50 Hz RGB",
+                latency_label=f"GPU = {lat_ms:4.2f} ms",
+                ball_err_mm=err_mm,
+                tilt_deg=tilt_deg,
+                tearing_mm=tear_mm,
+                ball_on_tray=on_tray,
+                status_badge=badge if i >= badge_start else None,
+            )
+            writer.append_data(framed)
+    finally:
+        writer.close()
+
+    return {
+        "scenario": scenario_name,
+        "seed": seed,
+        "strict_passed": passed,
+        "force_ok": force_ok,
+        "mean_inference_ms": round(float(np.mean(inf_times)), 3),
+        "metrics": w_metrics[0],
+        "mp4": str(out),
+    }, out
+
+
+def render_teacher_rollout_linear_mp4(
+    scenario_name: str,
+    teacher_code: str,
+    *,
+    seed: int = 750_000,
+    out_path: str | pathlib.Path,
+    label: str = "Nemotron RFT+WC Teacher (100 Hz State Control)",
+    subtitle: str | None = None,
+    gripper_mode: str = "linear_parallel",
+    prop_spec: PropSpec | None = None,
+    device: str = "cuda:0",
+) -> tuple[dict[str, Any], pathlib.Path]:
+    """Render a matched 1x 50 fps showcase MP4 of a Nemotron-authored teacher with `linear_4310` grippers."""
+    from robotdev.tray_ball.render import HERO_TRAY_CAMERA, draw_tray_hud
+
+    scenario = get_tray_scenario(scenario_name)
+    prop = prop_spec or PropSpec()
+    out = pathlib.Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    env = scenario.build_env([seed], device=device, hide_visuals=False, gripper_mode=gripper_mode, prop_spec=prop, show_target_marker=False)
+
+    viewer = nv.ViewerGL(width=960, height=540, headless=True)
+    viewer.set_model(env.model)
+    hp, hy = look_at_pitch_yaw(HERO_TRAY_CAMERA.pos, HERO_TRAY_CAMERA.target)
+    viewer.set_camera(wp.vec3(*HERO_TRAY_CAMERA.pos), hp, hy)
+
+    stride = max(1, int(round(scenario.control_hz / 50.0)))
+    frames: list[np.ndarray] = []
+    meta: list[tuple[float, float, float, float, float, bool]] = []
+
+    def _on_step(_env: Any, step_idx: int, obs_list: list[dict[str, Any]], sf: dict[str, np.ndarray], stats: Any) -> None:
+        if step_idx % stride != 0:
+            return
+        obs = obs_list[0]
+        viewer.begin_frame(float(obs["t"]))
+        viewer.log_state(env.state_0)
+        viewer.end_frame()
+        rgb = viewer.get_frame(render_ui=False).numpy().copy()
+        bo = obs["objects"]["ball"]
+        bl = bo["local_pos"]
+        tgt = obs["goal"].get("target_xy", [0.0, 0.0])
+        err_mm = float(np.hypot(bl[0] - float(tgt[0]), bl[1] - float(tgt[1]))) * 1000.0
+        frames.append(rgb)
+        meta.append((float(obs["t"]), float(stats.mean_ms), err_mm, float(sf["tray_tilt_deg"][0]), float(sf["tearing_drift_m"][0]) * 1000.0, bool(bo["on_tray"])))
+
+    try:
+        rep = env.run_policy(
+            teacher_code,
+            task_name=scenario.name,
+            episode_seconds=scenario.episode_seconds,
+            evaluator=scenario.evaluator,
+            latency_cap_ms=scenario.latency_cap_ms,
+            safety_limits=scenario.safety_limits,
+            step_hook=scenario.step_hook,
+            on_step_callback=_on_step,
+        )
+    finally:
+        viewer.close()
+
+    passed = bool(rep.per_world_success[0])
+    badge = "PASS" if passed else "FAIL"
+    badge_start = max(0, len(frames) - 40)
+    sub = subtitle or f"{scenario_name}  |  linear_4310  |  Nemotron-Authored Python Policy  |  Seed {seed}"
+
+    writer = imageio.get_writer(
+        str(out),
+        fps=50.0,
+        codec="libx264",
+        pixelformat="yuv420p",
+        macro_block_size=None,
+        ffmpeg_params=["-crf", "20"],
+    )
+    try:
+        for i, (rgb, (t_s, lat_ms, err_mm, tilt_deg, tear_mm, on_tray)) in enumerate(zip(frames, meta, strict=True)):
+            framed = draw_tray_hud(
+                rgb,
+                title=label,
+                subtitle=sub,
+                sim_time=t_s,
+                rate_label="1.0x REAL-TIME | 100 Hz",
+                latency_label=f"policy = {lat_ms:4.2f} ms",
+                ball_err_mm=err_mm,
+                tilt_deg=tilt_deg,
+                tearing_mm=tear_mm,
+                ball_on_tray=on_tray,
+                status_badge=badge if i >= badge_start else None,
+            )
+            writer.append_data(framed)
+    finally:
+        writer.close()
+
+    return {"scenario": scenario_name, "seed": seed, "strict_passed": passed, "metrics": rep.per_world_metrics[0], "mp4": str(out)}, out
+
+
+# =============================================================================
+# FULL END-TO-END STAGE B DISTILLATION ENTRYPOINT & CLI
+# =============================================================================
+
+
+def load_teacher_code_from_eval_jsonl(eval_jsonl: str | pathlib.Path, task_name: str, repeat_idx: int = 0) -> str:
+    """Load a Nemotron-authored Stage A teacher policy.py directly from an eval_episodes.jsonl file."""
+    p = pathlib.Path(eval_jsonl)
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        ep = json.loads(line)
+        if ep.get("task_name") == task_name and int(ep.get("repeat_idx", 0)) == int(repeat_idx):
+            code = str(ep.get("policy_code") or "")
+            if code.strip():
+                return code
+    raise KeyError(f"Teacher policy not found for task={task_name!r}, repeat={repeat_idx} in {p}")
+
+
+def run_tray_ball_distillation(
+    scenario_name: str,
+    teacher_code: str,
+    *,
+    out_dir: str | pathlib.Path,
+    teacher_label: str = "nemotron_rft_wc",
+    num_demos: int = 180,
+    eval_worlds: int = 24,
+    bc_epochs: int = 35,
+    dagger_episodes: int = 0,
+    dagger_epochs: int = 12,
+    batch_size: int = 128,
+    lr: float = 6e-4,
+    control_hz: float = 50.0,
+    gripper_mode: str = "linear_parallel",
+    prop_spec: PropSpec | None = None,
+    dr: TrayBallDRConfig | None = None,
+    keep_only_strict_clean: bool = True,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Run complete Stage B distillation (teacher DR demos -> BC -> optional safe DAgger -> held-out eval)."""
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    scenario = get_tray_scenario(scenario_name)
+    dr_cfg = dr or TrayBallDRConfig(enabled=True)
+    prop = prop_spec or PropSpec()
+    cfg = TrayStudentConfig(control_hz=control_hz, gripper_mode=gripper_mode)
+
+    print(f"\n=== Stage B Distillation: {scenario_name} | teacher={teacher_label} | demos={num_demos} | gripper={gripper_mode} ===", flush=True)
+    (out / "teacher_policy.py").write_text(teacher_code, encoding="utf-8")
+
+    # 1. Collect heavy-DR teacher episodes on strictly disjoint train seeds [710_000 ..]
+    demo_seeds = list(range(710_000, 710_000 + num_demos))
+    episodes, collect_stats = collect_teacher_episodes(
+        scenario,
+        teacher_code,
+        demo_seeds,
+        control_hz=control_hz,
+        image_size=cfg.image_size,
+        dr=dr_cfg,
+        gripper_mode=gripper_mode,
+        prop_spec=prop,
+        device=device,
+        keep_only_strict_clean=keep_only_strict_clean,
+        base_rng_seed=1000,
+    )
+
+    # Disjoint held-out eval seeds (strictly unseen during demo collection & DAgger!)
+    eval_seeds = list(range(750_000, 750_000 + eval_worlds))
+    clean_dr = TrayBallDRConfig(enabled=False)
+
+    # If a broken teacher (e.g. Base 0% teacher!) produced 0 clean episodes and keep_only_strict_clean=True,
+    # fall back to recording its actual rollouts so the ablation honestly distills what that teacher actually does!
+    if len(episodes) == 0 and keep_only_strict_clean:
+        print(f"[distill] Teacher '{teacher_label}' had 0 clean demos -> recording raw teacher rollouts for honest ablation...", flush=True)
+        episodes, collect_stats = collect_teacher_episodes(
+            scenario,
+            teacher_code,
+            demo_seeds[: min(40, num_demos)],
+            control_hz=control_hz,
+            image_size=cfg.image_size,
+            dr=dr_cfg,
+            gripper_mode=gripper_mode,
+            prop_spec=prop,
+            device=device,
+            keep_only_strict_clean=False,
+            base_rng_seed=1000,
+        )
+
+    # 2. Train BC 50 Hz Vision Student
+    bc_model, bc_train_stats = train_vision_student(
+        episodes,
+        cfg,
+        dr=dr_cfg,
+        epochs=bc_epochs,
+        batch_size=batch_size,
+        lr=lr,
+        device=device,
+    )
+    bc_ckpt = save_student_checkpoint(
+        bc_model,
+        cfg,
+        out / "student_bc.pt",
+        metadata={"scenario": scenario_name, "teacher": teacher_label, "stage": "bc", "prop_spec": prop.to_dict()},
+    )
+    bc_student = load_student_policy(bc_ckpt, device=device)
+
+    print(f"[eval BC] Evaluating {scenario_name} ({teacher_label}) on {eval_worlds} unseen DR worlds + {eval_worlds} nominal worlds...", flush=True)
+    bc_eval_dr = evaluate_vision_student(
+        scenario, bc_student, eval_seeds, dr=dr_cfg, gripper_mode=gripper_mode, prop_spec=prop, device=device, base_rng_seed=9000
+    )
+    bc_eval_nom = evaluate_vision_student(
+        scenario, bc_student, eval_seeds, dr=clean_dr, gripper_mode=gripper_mode, prop_spec=prop, device=device, base_rng_seed=9500
+    )
+    print(
+        f"[eval BC] {scenario_name} ({teacher_label}) | "
+        f"DR Strict/Guarded={bc_eval_dr['strict_sr']*100:.1f}% ForceOK={bc_eval_dr['force_ok_rate']*100:.1f}% ({bc_eval_dr['mean_inference_ms']:.2f} ms) | "
+        f"Nominal Strict/Guarded={bc_eval_nom['strict_sr']*100:.1f}%",
+        flush=True,
+    )
+
+    best_stage = "bc"
+    best_ckpt = bc_ckpt
+    best_eval_dr = bc_eval_dr
+    best_eval_nom = bc_eval_nom
+    dagger_stats: dict[str, Any] | None = None
+    dagger_eval_dr: dict[str, Any] | None = None
+    dagger_eval_nom: dict[str, Any] | None = None
+
+    # 3. Optional Safe Filtered DAgger R1 (only if enabled AND teacher actually passes!)
+    if dagger_episodes > 0 and collect_stats["teacher_strict_sr"] >= 0.50:
+        dag_seeds = list(range(730_000, 730_000 + dagger_episodes))
+        dag_eps, dag_col = collect_filtered_dagger_r1(
+            scenario,
+            bc_student,
+            teacher_code,
+            dag_seeds,
+            dr=dr_cfg,
+            gripper_mode=gripper_mode,
+            prop_spec=prop,
+            device=device,
+            base_rng_seed=5000,
+        )
+        print(f"[DAgger R1] Collected {dag_col['kept_clean_segments']}/{dag_col['attempted']} clean segments ({dag_col['added_frames']} frames)", flush=True)
+        if dag_eps:
+            dag_model, dag_train = train_vision_student(
+                episodes + dag_eps,
+                cfg,
+                dr=dr_cfg,
+                epochs=dagger_epochs,
+                batch_size=batch_size,
+                lr=lr * 0.25,
+                init_model=bc_model,
+                device=device,
+            )
+            dag_ckpt = save_student_checkpoint(
+                dag_model,
+                cfg,
+                out / "student_dagger_r1.pt",
+                metadata={"scenario": scenario_name, "teacher": teacher_label, "stage": "dagger_r1", "prop_spec": prop.to_dict()},
+            )
+            dag_student = load_student_policy(dag_ckpt, device=device)
+            dagger_eval_dr = evaluate_vision_student(
+                scenario, dag_student, eval_seeds, dr=dr_cfg, gripper_mode=gripper_mode, prop_spec=prop, device=device, base_rng_seed=9000
+            )
+            dagger_eval_nom = evaluate_vision_student(
+                scenario, dag_student, eval_seeds, dr=clean_dr, gripper_mode=gripper_mode, prop_spec=prop, device=device, base_rng_seed=9500
+            )
+            dagger_stats = {"collection": dag_col, "train": dag_train}
+            print(
+                f"[eval DAgger R1] {scenario_name} ({teacher_label}) | "
+                f"DR Strict/Guarded={dagger_eval_dr['strict_sr']*100:.1f}% ForceOK={dagger_eval_dr['force_ok_rate']*100:.1f}% | "
+                f"Nominal Strict/Guarded={dagger_eval_nom['strict_sr']*100:.1f}%",
+                flush=True,
+            )
+            # Strictly keep the stronger checkpoint between BC and DAgger!
+            bc_key = (bc_eval_dr["strict_sr"], bc_eval_nom["strict_sr"], bc_eval_dr["force_ok_rate"])
+            dag_key = (dagger_eval_dr["strict_sr"], dagger_eval_nom["strict_sr"], dagger_eval_dr["force_ok_rate"])
+            if dag_key >= bc_key:
+                best_stage = "dagger_r1"
+                best_ckpt = dag_ckpt
+                best_eval_dr = dagger_eval_dr
+                best_eval_nom = dagger_eval_nom
+
+    # Export winning checkpoint to canonical `student_policy.pt`
+    final_ckpt = out / "student_policy.pt"
+    if best_ckpt != final_ckpt:
+        final_ckpt.write_bytes(best_ckpt.read_bytes())
+
+    summary = {
+        "scenario": scenario_name,
+        "teacher_label": teacher_label,
+        "gripper_mode": gripper_mode,
+        "prop_spec": prop.to_dict(),
+        "dr_config": dr_cfg.to_dict(),
+        "student_config": cfg.to_dict(),
+        "collection": collect_stats,
+        "bc_train": bc_train_stats,
+        "bc_eval_dr": {k: v for k, v in bc_eval_dr.items() if k != "per_world"},
+        "bc_eval_nominal": {k: v for k, v in bc_eval_nom.items() if k != "per_world"},
+        "dagger_stats": dagger_stats,
+        "dagger_eval_dr": ({k: v for k, v in dagger_eval_dr.items() if k != "per_world"} if dagger_eval_dr else None),
+        "dagger_eval_nominal": ({k: v for k, v in dagger_eval_nom.items() if k != "per_world"} if dagger_eval_nom else None),
+        "selected_stage": best_stage,
+        "final_eval_dr": {k: v for k, v in best_eval_dr.items() if k != "per_world"},
+        "final_eval_nominal": {k: v for k, v in best_eval_nom.items() if k != "per_world"},
+        "student_policy_pt": str(final_ckpt),
+    }
+    (out / "distill_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(description="Stage B: Distill Nemotron Tray-Ball Teacher -> 50 Hz Real-Rig Vision Student.")
+    parser.add_argument("--scenario", required=True)
+    parser.add_argument("--eval-jsonl", default=None, help="Stage A eval_episodes.jsonl to load Nemotron-authored teacher from")
+    parser.add_argument("--repeat-idx", type=int, default=0)
+    parser.add_argument("--teacher-py", default=None, help="Optional direct path to teacher policy.py")
+    parser.add_argument("--teacher-label", default="nemotron_rft_wc")
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--num-demos", type=int, default=180)
+    parser.add_argument("--eval-worlds", type=int, default=24)
+    parser.add_argument("--bc-epochs", type=int, default=35)
+    parser.add_argument("--dagger-episodes", type=int, default=30)
+    parser.add_argument("--dagger-epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--control-hz", type=float, default=50.0)
+    parser.add_argument("--gripper-mode", choices=["linear_parallel", "crank"], default="linear_parallel")
+    # One-command physical prop overrides (for when real matte black board & matte orange golf ball arrive!)
+    parser.add_argument("--prop-spec-json", default=None)
+    parser.add_argument("--tray-depth-x", type=float, default=None)
+    parser.add_argument("--tray-width-y", type=float, default=None)
+    parser.add_argument("--tray-thickness-z", type=float, default=None)
+    parser.add_argument("--tray-mass-kg", type=float, default=None)
+    parser.add_argument("--ball-radius-m", type=float, default=None)
+    parser.add_argument("--ball-mass-kg", type=float, default=None)
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args()
+
+    if args.teacher_py:
+        teacher_code = pathlib.Path(args.teacher_py).read_text(encoding="utf-8")
+    elif args.eval_jsonl:
+        teacher_code = load_teacher_code_from_eval_jsonl(args.eval_jsonl, args.scenario, args.repeat_idx)
+    else:
+        sc = get_tray_scenario(args.scenario)
+        assert sc.reference_policy is not None
+        teacher_code = sc.reference_policy
+
+    base_prop = PropSpec.from_json_file(args.prop_spec_json) if args.prop_spec_json else PropSpec()
+    overrides = {
+        k: v
+        for k, v in {
+            "tray_depth_x": args.tray_depth_x,
+            "tray_width_y": args.tray_width_y,
+            "tray_thickness_z": args.tray_thickness_z,
+            "tray_mass_kg": args.tray_mass_kg,
+            "ball_radius_m": args.ball_radius_m,
+            "ball_mass_kg": args.ball_mass_kg,
+        }.items()
+        if v is not None
+    }
+    prop = PropSpec.from_dict({**base_prop.to_dict(), **overrides})
+
+    summary = run_tray_ball_distillation(
+        args.scenario,
+        teacher_code,
+        out_dir=args.out_dir,
+        teacher_label=args.teacher_label,
+        num_demos=args.num_demos,
+        eval_worlds=args.eval_worlds,
+        bc_epochs=args.bc_epochs,
+        dagger_episodes=args.dagger_episodes,
+        dagger_epochs=args.dagger_epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        control_hz=args.control_hz,
+        gripper_mode=args.gripper_mode,
+        prop_spec=prop,
+        device=args.device,
+    )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    _cli()

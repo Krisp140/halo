@@ -20,6 +20,12 @@ from robotdev.sim.yam_api import (
     yam_fk,
     yam_ik_step,
 )
+from robotdev.tray_ball.rig_spec import (
+    PropSpec,
+    get_active_gripper_mode,
+    get_active_prop_spec,
+    get_tcp_offset,
+)
 
 # Exact real-rig constants (mirrored here so policy.py only needs one import)
 TRAY_LEFT_BASE_POS = np.array([0.0, +0.30, 0.0], dtype=np.float64)
@@ -99,12 +105,18 @@ def tray_pose_to_hand_targets(
     roll: float,
     pitch: float,
     yaw: float = 0.0,
+    *,
+    prop_spec: PropSpec | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute rigidly coupled (left_pos, left_quat, right_pos, right_quat) with ZERO tearing drift."""
+    prop = get_active_prop_spec(prop_spec)
+    half_span = prop.grasp_span_m * 0.5
+    g_left = np.array([0.0, +half_span, 0.0], dtype=np.float64)
+    g_right = np.array([0.0, -half_span, 0.0], dtype=np.float64)
     c = np.asarray(tray_center, dtype=np.float64)
     R_tray = tray_rpy_to_rot(roll, pitch, yaw)
-    left_pos = c + R_tray @ TRAY_LEFT_GRASP_LOCAL
-    right_pos = c + R_tray @ TRAY_RIGHT_GRASP_LOCAL
+    left_pos = c + R_tray @ g_left
+    right_pos = c + R_tray @ g_right
     left_quat = rot_to_quat(R_tray @ R_LEFT_GRASP)
     right_quat = rot_to_quat(R_tray @ R_RIGHT_GRASP)
     return left_pos, left_quat, right_pos, right_quat
@@ -120,18 +132,42 @@ def solve_bimanual_tray_pose_q16(
     q_init_right: np.ndarray | None = None,
     iters: int = 35,
     gripper: float = 0.10,
+    gripper_mode: str | None = None,
+    prop_spec: PropSpec | None = None,
 ) -> np.ndarray:
     """Solve exact 16-DOF closed-chain bimanual YAM joint posture for a given tray pose."""
-    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(tray_center, roll, pitch, yaw)
+    mode = get_active_gripper_mode(gripper_mode)
+    tcp_off = get_tcp_offset(mode)
+    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(tray_center, roll, pitch, yaw, prop_spec=prop_spec)
     ql = np.asarray(q_init_left[:6] if q_init_left is not None else YAM_HOME_Q[:6], dtype=np.float64).copy()
     qr = np.asarray(q_init_right[:6] if q_init_right is not None else YAM_HOME_Q[:6], dtype=np.float64).copy()
     for _ in range(iters):
-        ql = yam_ik_step(ql, l_pos, l_quat, base_pos=TRAY_LEFT_BASE_POS, pos_gain=1.0, rot_gain=0.9, damping=0.04, max_step_rad=0.22)
-        qr = yam_ik_step(qr, r_pos, r_quat, base_pos=TRAY_RIGHT_BASE_POS, pos_gain=1.0, rot_gain=0.9, damping=0.04, max_step_rad=0.22)
+        ql = yam_ik_step(
+            ql,
+            l_pos,
+            l_quat,
+            base_pos=TRAY_LEFT_BASE_POS,
+            tcp_offset=tcp_off,
+            pos_gain=1.0,
+            rot_gain=0.9,
+            damping=0.04,
+            max_step_rad=0.22,
+        )
+        qr = yam_ik_step(
+            qr,
+            r_pos,
+            r_quat,
+            base_pos=TRAY_RIGHT_BASE_POS,
+            tcp_offset=tcp_off,
+            pos_gain=1.0,
+            rot_gain=0.9,
+            damping=0.04,
+            max_step_rad=0.22,
+        )
     return np.concatenate([make_yam_arm_action(ql, gripper), make_yam_arm_action(qr, gripper)])
 
 
-_CACHED_TRAY_HOME_Q16: np.ndarray | None = None
+_CACHED_TRAY_HOME_Q16: dict[tuple[str, float], np.ndarray] = {}
 
 
 def tray_home_q16(
@@ -139,15 +175,22 @@ def tray_home_q16(
     roll: float = 0.0,
     pitch: float = 0.0,
     yaw: float = 0.0,
+    *,
+    gripper_mode: str | None = None,
+    prop_spec: PropSpec | None = None,
 ) -> np.ndarray:
     """Return the exact 16-DOF YAM posture holding the tray cleanly at `tray_center`."""
-    global _CACHED_TRAY_HOME_Q16
+    mode = get_active_gripper_mode(gripper_mode)
+    prop = get_active_prop_spec(prop_spec)
     if tray_center is None and roll == 0.0 and pitch == 0.0 and yaw == 0.0:
-        if _CACHED_TRAY_HOME_Q16 is None:
-            _CACHED_TRAY_HOME_Q16 = solve_bimanual_tray_pose_q16(TRAY_NOMINAL_CENTER, 0.0, 0.0, 0.0)
-        return _CACHED_TRAY_HOME_Q16.copy()
+        key = (mode, round(prop.grasp_span_m, 5))
+        if key not in _CACHED_TRAY_HOME_Q16:
+            _CACHED_TRAY_HOME_Q16[key] = solve_bimanual_tray_pose_q16(
+                TRAY_NOMINAL_CENTER, 0.0, 0.0, 0.0, gripper_mode=mode, prop_spec=prop
+            )
+        return _CACHED_TRAY_HOME_Q16[key].copy()
     c = TRAY_NOMINAL_CENTER if tray_center is None else np.asarray(tray_center, dtype=np.float64)
-    return solve_bimanual_tray_pose_q16(c, roll, pitch, yaw)
+    return solve_bimanual_tray_pose_q16(c, roll, pitch, yaw, gripper_mode=mode, prop_spec=prop)
 
 
 def solve_bimanual_tray_ik(
@@ -164,12 +207,16 @@ def solve_bimanual_tray_ik(
     max_step_rad: float = 0.14,
     ik_iters: int = 3,
     gripper: float = 0.10,
+    gripper_mode: str | None = None,
+    prop_spec: PropSpec | None = None,
 ) -> dict[str, np.ndarray]:
-    """Real-time (<0.20 ms) closed-chain bimanual YAM IK step for commanding a tray pose.
+    """Real-time (<0.7 ms) closed-chain bimanual YAM IK step for commanding a tray pose.
 
     Couples left and right gripper poses rigidly to the tray edges so internal bimanual tearing
     force stays near zero while smoothly tracking roll and pitch tilts at 50-100 Hz.
     """
+    mode = get_active_gripper_mode(gripper_mode)
+    tcp_off = get_tcp_offset(mode)
     c = TRAY_NOMINAL_CENTER if tray_center is None else np.asarray(tray_center, dtype=np.float64)
     c = np.array(
         [
@@ -183,7 +230,7 @@ def solve_bimanual_tray_ik(
     p_clamped = float(np.clip(pitch, -max_tilt_rad, max_tilt_rad))
     y_clamped = float(np.clip(yaw, -0.12, 0.12))
 
-    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(c, r_clamped, p_clamped, y_clamped)
+    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(c, r_clamped, p_clamped, y_clamped, prop_spec=prop_spec)
     ql = np.asarray(obs["left"]["q"][:6], dtype=np.float64).copy()
     qr = np.asarray(obs["right"]["q"][:6], dtype=np.float64).copy()
 
@@ -193,6 +240,7 @@ def solve_bimanual_tray_ik(
             l_pos,
             l_quat,
             base_pos=TRAY_LEFT_BASE_POS,
+            tcp_offset=tcp_off,
             pos_gain=pos_gain,
             rot_gain=rot_gain,
             damping=damping,
@@ -203,6 +251,7 @@ def solve_bimanual_tray_ik(
             r_pos,
             r_quat,
             base_pos=TRAY_RIGHT_BASE_POS,
+            tcp_offset=tcp_off,
             pos_gain=pos_gain,
             rot_gain=rot_gain,
             damping=damping,

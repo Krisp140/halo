@@ -29,6 +29,7 @@ from robotdev.tray_ball.rig_spec import (
     BALL_MASS_NOMINAL,
     TRAY_MASS_DR_RANGE,
     TRAY_MASS_NOMINAL,
+    PropSpec,
 )
 
 
@@ -58,6 +59,9 @@ class TrayScenarioSpec:
         *,
         device: str = "cuda:0",
         hide_visuals: bool = True,
+        gripper_mode: str = "crank",
+        prop_spec: PropSpec | None = None,
+        show_target_marker: bool = True,
     ) -> TrayBallSteelEnv:
         return TrayBallSteelEnv(
             self.build_specs(seeds),
@@ -65,6 +69,9 @@ class TrayScenarioSpec:
             substeps=self.substeps,
             device=device,
             hide_visuals=hide_visuals,
+            gripper_mode=gripper_mode,
+            prop_spec=prop_spec,
+            show_target_marker=show_target_marker,
         )
 
     def run(
@@ -74,8 +81,10 @@ class TrayScenarioSpec:
         *,
         device: str = "cuda:0",
         action_hold_steps: int = 1,
+        gripper_mode: str = "crank",
+        prop_spec: PropSpec | None = None,
     ) -> RolloutReport:
-        env = self.build_env(seeds, device=device, hide_visuals=True)
+        env = self.build_env(seeds, device=device, hide_visuals=True, gripper_mode=gripper_mode, prop_spec=prop_spec)
         return env.run_policy(
             policy_source,
             task_name=self.name,
