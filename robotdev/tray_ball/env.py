@@ -162,10 +162,11 @@ class TrayBallSteelEnv:
         self.ctrl_dt = 1.0 / self.control_hz
         self.sim_dt = self.ctrl_dt / self.substeps
         self.device = device
-        self.mjcf_path = resolve_yam_mjcf()
         self.gripper_mode = get_active_gripper_mode(gripper_mode)
+        self.mjcf_path = resolve_yam_mjcf(variant=self.gripper_mode)
         self.tcp_offset = get_tcp_offset(self.gripper_mode)
         self.prop_spec = get_active_prop_spec(prop_spec)
+        self._bodies_per_arm: int = YAM_BODIES_PER_ARM
         self._tray_half_x = self.prop_spec.tray_half_x
         self._tray_half_y = self.prop_spec.tray_half_y
         self._tray_half_z = self.prop_spec.tray_half_z
@@ -201,6 +202,7 @@ class TrayBallSteelEnv:
             wb.rigid_gap = 0.002
 
             # Add left (+0.30) and right (-0.30) I2RT YAM arms facing +X
+            # (`yam_linear_4310.xml` for linear_parallel with real gripper/tip/D405 STLs; `yam.xml` for crank)
             for bp in (LEFT_BASE_POS, RIGHT_BASE_POS):
                 wb.add_mjcf(
                     str(self.mjcf_path),
@@ -209,6 +211,7 @@ class TrayBallSteelEnv:
                     enable_self_collisions=False,
                     hide_visuals=hide_visuals,
                 )
+            self._bodies_per_arm = wb.body_count // 2
 
             # Configure exact measured real-rig joint kp, kd, and damping/friction
             for arm_idx in range(2):
@@ -228,69 +231,22 @@ class TrayBallSteelEnv:
 
             # Disable arm-to-tray micro-chatter; arms couple to tray via compliant 6-DOF bilateral pinch wrench
             collide_flag = int(newton.ShapeFlags.COLLIDE_SHAPES)
-            visible_flag = int(newton.ShapeFlags.VISIBLE)
             for si in range(len(wb.shape_body)):
                 wb.shape_gap[si] = 0.002
                 wb.shape_flags[si] &= ~collide_flag
-                # When using real-rig `linear_4310` parallel-jaw grippers, hide stock crank finger meshes
-                if self.gripper_mode == "linear_parallel":
-                    local_b = int(wb.shape_body[si])
-                    if (local_b % YAM_BODIES_PER_ARM) >= 7:
-                        wb.shape_flags[si] &= ~visible_flag
-
-            # Attach clean dark matte `linear_4310` parallel-jaw actuator + finger pad boxes (10.8 mm x 9.0 mm face)
-            if self.gripper_mode == "linear_parallel" and not hide_visuals:
-                vis_only_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0, gap=0.0, is_solid=False)
-                dark_matte = (0.14, 0.15, 0.17)
-                rail_matte = (0.20, 0.21, 0.24)
-                pad_z = float(self.tcp_offset[2])  # 0.1347 m along +Z_l6
-                pad_hx = LINEAR_PAD_THICK_X_M * 0.5  # 3.0 mm half-thickness along X_l6
-                pad_hy = LINEAR_PAD_FACE_Y_M * 0.5  # 4.5 mm half-width (9.0 mm face)
-                pad_hz = LINEAR_PAD_FACE_Z_M * 0.5  # 5.4 mm half-length (10.8 mm face)
-                pad_x_off = self._tray_half_z + pad_hx + 0.0005  # clamps flush on top & bottom of tray edge
-                for arm_idx in range(2):
-                    l6_b = arm_idx * YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
-                    s_before = len(wb.shape_body)
-                    # Compact linear_4310 housing behind parallel rails
-                    wb.add_shape_box(
-                        l6_b,
-                        xform=wp.transform((0.0, 0.0, 0.072), wp.quat_identity()),
-                        hx=0.026,
-                        hy=0.016,
-                        hz=0.024,
-                        cfg=vis_only_cfg,
-                        color=rail_matte,
-                        label=f"linear4310_housing_{arm_idx}",
-                    )
-                    # Parallel finger bars + 10.8 mm x 9.0 mm dark matte pinch pads on +/-X_l6
-                    for sign in (-1.0, +1.0):
-                        wb.add_shape_box(
-                            l6_b,
-                            xform=wp.transform((sign * (pad_x_off + 0.002), 0.0, 0.112), wp.quat_identity()),
-                            hx=0.0035,
-                            hy=0.0055,
-                            hz=0.019,
-                            cfg=vis_only_cfg,
-                            color=rail_matte,
-                            label=f"linear4310_stem_{arm_idx}_{int(sign)}",
-                        )
-                        wb.add_shape_box(
-                            l6_b,
-                            xform=wp.transform((sign * pad_x_off, 0.0, pad_z), wp.quat_identity()),
-                            hx=pad_hx,
-                            hy=pad_hy,
-                            hz=pad_hz,
-                            cfg=vis_only_cfg,
-                            color=dark_matte,
-                            label=f"linear4310_pad_{arm_idx}_{int(sign)}",
-                        )
-                    for si_vis in range(s_before, len(wb.shape_body)):
-                        wb.shape_flags[si_vis] &= ~collide_flag
 
             # Initialize arms cleanly at the exact tray pose (including tilted_start_recovery!)
             tc = np.asarray(spec.tray_center, dtype=np.float64)
             r0, p0, y0 = spec.init_tray_rpy
             q_init = tray_home_q16(tc, r0, p0, y0, gripper_mode=self.gripper_mode, prop_spec=self.prop_spec)
+            if self.gripper_mode == "linear_parallel":
+                # Official yam_linear_4310.xml: both slide fingers open with +q (0=closed, +tray_half_z=clamped on tray)
+                clamp_q = float(np.clip(self._tray_half_z, -0.005, 0.0475))
+                q_init = q_init.copy()
+                q_init[6] = clamp_q
+                q_init[7] = clamp_q
+                q_init[14] = clamp_q
+                q_init[15] = clamp_q
             wb.joint_q[:YAM_BIMANUAL_DOFS] = q_init.tolist()
 
             # Add rigid dark matte rimless tray (parameterized by PropSpec)
@@ -416,8 +372,8 @@ class TrayBallSteelEnv:
         self._arm_gravcomp_f = np.zeros((self.model.body_count, 6), dtype=np.float32)
         for w in range(self.num_worlds):
             b0 = self._body_offsets[w]
-            for local_b in range(2 * YAM_BODIES_PER_ARM):
-                if (local_b % YAM_BODIES_PER_ARM) >= 2:
+            for local_b in range(2 * self._bodies_per_arm):
+                if (local_b % self._bodies_per_arm) >= 2:
                     gb = b0 + local_b
                     self._arm_gravcomp_f[gb, 2] = float(masses[gb] * 9.81)
 
@@ -506,7 +462,7 @@ class TrayBallSteelEnv:
 
             # First measure left-right TCP separation to detect bimanual tearing!
             l6_l = b0 + YAM_LINK6_LOCAL_BODY
-            l6_r = b0 + YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
+            l6_r = b0 + self._bodies_per_arm + YAM_LINK6_LOCAL_BODY
             tcp_l = bq[l6_l, :3].astype(np.float64) + quat_to_rot(bq[l6_l, 3:7].astype(np.float64)) @ self.tcp_offset
             tcp_r = bq[l6_r, :3].astype(np.float64) + quat_to_rot(bq[l6_r, 3:7].astype(np.float64)) @ self.tcp_offset
             hand_span = float(np.linalg.norm(tcp_l - tcp_r))
@@ -517,7 +473,7 @@ class TrayBallSteelEnv:
             grasp_active = drift < 0.045
             if grasp_active:
                 for arm_idx, (g_loc, R_hand) in enumerate(((self._g_left_local, R_LEFT_GRASP), (self._g_right_local, R_RIGHT_GRASP))):
-                    l6 = b0 + arm_idx * YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
+                    l6 = b0 + arm_idx * self._bodies_per_arm + YAM_LINK6_LOCAL_BODY
                     l6p = bq[l6, :3].astype(np.float64)
                     l6R = quat_to_rot(bq[l6, 3:7].astype(np.float64))
                     l6v = bqd[l6, :3].astype(np.float64)
@@ -589,7 +545,7 @@ class TrayBallSteelEnv:
             qd16 = qd_all[qd0 : qd0 + YAM_BIMANUAL_DOFS].astype(np.float64)
 
             def _arm_obs(arm_idx: int, base_pos: np.ndarray) -> dict[str, Any]:
-                l6_idx = b0 + arm_idx * YAM_BODIES_PER_ARM + YAM_LINK6_LOCAL_BODY
+                l6_idx = b0 + arm_idx * self._bodies_per_arm + YAM_LINK6_LOCAL_BODY
                 l6_pos = bq[l6_idx, :3].astype(np.float64) - origin
                 l6_quat = bq[l6_idx, 3:7].astype(np.float64)
                 l6_R = quat_to_rot(l6_quat)
@@ -599,13 +555,14 @@ class TrayBallSteelEnv:
                 tcp_vel = l6_lin + np.cross(l6_ang, l6_R @ self.tcp_offset)
                 qa = q16[arm_idx * 8 : (arm_idx + 1) * 8]
                 qda = qd16[arm_idx * 8 : (arm_idx + 1) * 8]
+                g_width = float(qa[6] + qa[7]) if self.gripper_mode == "linear_parallel" else float(qa[6] - qa[7])
                 return {
                     "q": qa,
                     "qd": qda,
                     "ee_pos": tcp_pos,
                     "ee_quat": l6_quat,
                     "ee_vel": tcp_vel,
-                    "gripper_width": float(qa[6] - qa[7]),
+                    "gripper_width": g_width,
                     "base_pos": base_pos.copy(),
                 }
 
@@ -701,8 +658,15 @@ class TrayBallSteelEnv:
             current_obs = self.get_observations()
 
         target_q = np.zeros(self.control.joint_target_q.shape, dtype=np.float32)
+        clamp_q = float(np.clip(self._tray_half_z, -0.005, 0.0475))
         for w, (act, obs) in enumerate(zip(actions, current_obs, strict=True)):
             q_target = _parse_bimanual_action(act, obs)
+            if self.gripper_mode == "linear_parallel":
+                q_target = q_target.copy()
+                q_target[6] = clamp_q
+                q_target[7] = clamp_q
+                q_target[14] = clamp_q
+                q_target[15] = clamp_q
             q0 = self._q_offsets[w]
             target_q[q0 : q0 + YAM_BIMANUAL_DOFS] = q_target.astype(np.float32)
 

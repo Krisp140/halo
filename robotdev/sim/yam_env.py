@@ -48,12 +48,21 @@ YAM_FINGER_LOCAL_BODIES = (7, 8, 9, 10, 11, 12)
 _MENAGERIE_YAM_API = "https://api.github.com/repos/google-deepmind/mujoco_menagerie/contents/i2rt_yam"
 
 
-def resolve_yam_mjcf() -> pathlib.Path:
-    """Download/locate the MIT-licensed i2rt YAM MJCF asset in external cache (never inside git)."""
+def resolve_yam_mjcf(variant: str = "crank") -> pathlib.Path:
+    """Download/locate the MIT-licensed i2rt YAM MJCF asset in external cache (never inside git).
+
+    Args:
+        variant: ``"crank"`` for ``yam.xml`` (default crank gripper) or ``"linear_parallel"`` /
+            ``"linear_4310"`` for the official ``yam_linear_4310.xml`` + ``assets/linear_4310/*.stl``
+            meshes (including wrist RealSense D405).
+    """
     cache_root = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache"))
     dst = cache_root / "i2rt_yam"
-    xml_path = dst / "yam.xml"
-    if xml_path.exists() and (dst / "assets/model2.stl").exists():
+    use_linear = str(variant).strip().lower() in ("linear_parallel", "linear_4310", "linear")
+    xml_name = "yam_linear_4310.xml" if use_linear else "yam.xml"
+    xml_path = dst / xml_name
+    marker_mesh = dst / ("assets/linear_4310/gripper.stl" if use_linear else "assets/model2.stl")
+    if xml_path.exists() and marker_mesh.exists():
         return xml_path
 
     dst.mkdir(parents=True, exist_ok=True)
@@ -73,8 +82,8 @@ def resolve_yam_mjcf() -> pathlib.Path:
                 _fetch_dir(item["url"], sub)
 
     _fetch_dir(_MENAGERIE_YAM_API, dst)
-    if not xml_path.exists():
-        raise FileNotFoundError(f"Failed to download i2rt YAM MJCF to {xml_path}")
+    if not xml_path.exists() or not marker_mesh.exists():
+        raise FileNotFoundError(f"Failed to download i2rt YAM MJCF ({xml_name}) to {xml_path}")
     return xml_path
 
 

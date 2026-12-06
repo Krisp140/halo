@@ -242,8 +242,11 @@ def test_linear_parallel_tcp_prop_spec_and_student_wrapper(tmp_path) -> None:
         load_student_policy,
         save_student_checkpoint,
     )
+    from robotdev.sim.yam_env import resolve_yam_mjcf
     from robotdev.tray_ball.rig_spec import PropSpec, YAM_TCP_LINEAR_PARALLEL, get_tcp_offset
 
+    assert resolve_yam_mjcf("linear_parallel").name == "yam_linear_4310.xml"
+    assert resolve_yam_mjcf("crank").name == "yam.xml"
     assert np.allclose(get_tcp_offset("linear_parallel"), [0.0, 0.0, 0.1347])
     assert np.allclose(YAM_TCP_LINEAR_PARALLEL, [0.0, 0.0, 0.1347])
 
