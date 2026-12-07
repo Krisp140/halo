@@ -249,10 +249,13 @@ class TrayBallSteelEnv:
                 q_init[15] = clamp_q
             wb.joint_q[:YAM_BIMANUAL_DOFS] = q_init.tolist()
 
-            # Add rigid dark matte rimless tray (parameterized by PropSpec)
+            # Add rigid dark matte rimless tray (parameterized by PropSpec; respect DR-sampled mass directly!)
             R0 = tray_rpy_to_rot(r0, p0, y0)
             q0_xyzw = rot_to_quat(R0)
-            tray_mass_eff = float(spec.tray_mass_kg) * self._tray_mass_scale
+            if abs(float(spec.tray_mass_kg) - TRAY_MASS_NOMINAL) > 1e-6:
+                tray_mass_eff = float(spec.tray_mass_kg)
+            else:
+                tray_mass_eff = float(self.prop_spec.tray_mass_kg)
             tray_vol = (2.0 * self._tray_half_x) * (2.0 * self._tray_half_y) * (2.0 * self._tray_half_z)
             tray_density = tray_mass_eff / tray_vol
             tray_b = wb.add_body(
@@ -326,8 +329,16 @@ class TrayBallSteelEnv:
             drag_map: dict[str, float] = {}
             for bspec in spec.balls:
                 bx, by = float(bspec.local_xy[0]), float(bspec.local_xy[1])
-                b_rad = float(self._ball_radius_override) if self._ball_radius_override is not None else float(bspec.radius)
-                b_mass = float(bspec.mass_kg) * self._ball_mass_scale
+                if abs(float(bspec.radius) - BALL_RADIUS) > 1e-6:
+                    b_rad = float(bspec.radius)
+                elif self._ball_radius_override is not None:
+                    b_rad = float(self._ball_radius_override)
+                else:
+                    b_rad = float(bspec.radius)
+                if abs(float(bspec.mass_kg) - BALL_MASS_NOMINAL) > 1e-6:
+                    b_mass = float(bspec.mass_kg)
+                else:
+                    b_mass = float(self.prop_spec.ball_mass_kg)
                 b_local = np.array([bx, by, self._tray_half_z + b_rad + 0.0002], dtype=np.float64)
                 b_world = tc + R0 @ b_local
                 b_vol = (4.0 / 3.0) * np.pi * (b_rad**3)
@@ -487,9 +498,10 @@ class TrayBallSteelEnv:
                     g_p = tp + r_tray
                     g_v = tv + np.cross(tw, r_tray)
 
-                    # Critically damped compliant grasp coupling across tray_mass in [0.20, 0.45] kg
-                    # (explicit stability factor D/I*sim_dt <= 0.60 << 2.0 on roll, pitch, and yaw)
-                    f_lin = 260.0 * (tcp_p - g_p) + 5.0 * (tcp_v - g_v)
+                    # Critically damped compliant grasp coupling (clamped >= 0.55 so lightweight 0.06 kg foamboard
+                    # still holds a 50 g golf ball rigidly with <3 mm sag while staying explicit-Euler stable!)
+                    m_scale = float(np.clip(float(masses[tray_gb]) / TRAY_MASS_NOMINAL, 0.55, 1.60))
+                    f_lin = (260.0 * m_scale) * (tcp_p - g_p) + (4.2 * m_scale) * (tcp_v - g_v)
                     fn = float(np.linalg.norm(f_lin))
                     if fn > max_pinch_friction:
                         f_lin *= max_pinch_friction / fn
@@ -498,7 +510,7 @@ class TrayBallSteelEnv:
 
                     R_des_tray = l6R @ R_hand.T
                     rot_err = orientation_error(tR, R_des_tray)
-                    tau_rot = 2.5 * rot_err + 0.08 * (l6w - tw)
+                    tau_rot = (2.5 * m_scale) * rot_err + (0.065 * m_scale) * (l6w - tw)
 
                     bf[tray_gb, :3] += f_lin.astype(np.float32)
                     bf[tray_gb, 3:6] += (np.cross(r_tray, f_lin) + tau_rot).astype(np.float32)
@@ -568,7 +580,7 @@ class TrayBallSteelEnv:
 
             left_arm = _arm_obs(0, LEFT_BASE_POS)
             right_arm = _arm_obs(1, RIGHT_BASE_POS)
-            tearing_drift = abs(float(np.linalg.norm(left_arm["ee_pos"] - right_arm["ee_pos"])) - TRAY_GRASP_SPAN_M)
+            tearing_drift = abs(float(np.linalg.norm(left_arm["ee_pos"] - right_arm["ee_pos"])) - self._grasp_span_m)
 
             tray_gb = b0 + self._tray_local_body[w]
             tp = bq[tray_gb, :3].astype(np.float64) - origin
@@ -585,7 +597,7 @@ class TrayBallSteelEnv:
                     "rpy": np.array([tr, tp_ang, ty], dtype=np.float64),
                     "lin_vel": tv,
                     "ang_vel": tw,
-                    "half_extents": np.array([TRAY_HALF_X, TRAY_HALF_Y, TRAY_HALF_Z], dtype=np.float64),
+                    "half_extents": np.array([self._tray_half_x, self._tray_half_y, self._tray_half_z], dtype=np.float64),
                     "shape": "box",
                     "is_static": False,
                 }

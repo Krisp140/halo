@@ -80,14 +80,18 @@ class TrayBallDRConfig:
     brightness_jitter: float = 0.22
     contrast_jitter: float = 0.22
     channel_gain_jitter: float = 0.12
+    color_temp_jitter: float = 0.0  # warm/cool white-balance shift (R+/B- opposed)
+    bg_brightness_jitter: float = 0.0  # directional tabletop/room lighting gradient
+    glare_prob: float = 0.0  # soft Gaussian overhead-LED specular glare patches
     pixel_noise_std: float = 6.0
     cutout_prob: float = 0.35  # rectangular + bar occluders (simulating poke-stick / hand)
     # Dynamics DR
     ball_mass_range: tuple[float, float] = BALL_MASS_DR_RANGE  # [0.003, 0.050] kg
+    ball_radius_range: tuple[float, float] | None = None  # optional e.g. (0.020, 0.0215) for 40-43 mm
     tray_mass_range: tuple[float, float] = TRAY_MASS_DR_RANGE  # [0.20, 0.45] kg
     friction_drag_jitter_frac: float = 0.30  # +/-30% rolling drag & friction
     arm_kp_jitter_frac: float = 0.15  # +/-15% arm kp
-    # Action delay DR at 50 Hz (1-2 steps = 20-40 ms)
+    # Action delay DR (1-2 steps at 50 Hz = 20-40 ms; 0-1 steps at 20 Hz = 0-50 ms)
     action_delay_steps_range: tuple[int, int] = (1, 2)
     # Simulated RealSense D435 camera refresh rate (30 Hz)
     camera_fps: float = 30.0
@@ -113,6 +117,7 @@ class TrayStudentConfig:
     proprio_dim: int = TRAY_PROPRIO_DIM
     action_dim: int = TRAY_ACTION_DIM
     rgb_history_stride: int = 2  # compare curr vs 2 camera ticks ago (~67 ms @ 30 Hz) for 2x sharper velocity SNR
+    max_joint_speed_deg_s: float = 0.0  # optional hardware joint speed cap (e.g. 60.0 deg/s at 20 Hz)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -197,35 +202,59 @@ def apply_heavy_visual_dr(
     *,
     episode_photometric: tuple[float, float, np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Apply photometric jitter, color gain, Gaussian noise, and rectangular/bar poke-stick cutouts."""
+    """Apply photometric jitter, color-temp/lighting gradients, specular glare, noise, and dowel/hand cutouts."""
     if not dr.enabled:
         return img_uint8
     arr = img_uint8.astype(np.float32)
+    h, w, _ = arr.shape
     if episode_photometric is not None:
         alpha, beta, ch_gain = episode_photometric
     else:
         alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter))
         beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0)
         ch_gain = (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
+        if dr.color_temp_jitter > 0.0:
+            ct = float(rng.uniform(-dr.color_temp_jitter, dr.color_temp_jitter))
+            ch_gain = ch_gain * np.array([[[1.0 + ct, 1.0, 1.0 - ct]]], dtype=np.float32)
 
     arr = ((arr - 127.5) * alpha + 127.5 + beta) * ch_gain
+
+    # Directional room/tabletop lighting gradient (simulating window/lamp brightness across board & table)
+    if dr.bg_brightness_jitter > 0.0:
+        gx = float(rng.uniform(-dr.bg_brightness_jitter, dr.bg_brightness_jitter)) * 110.0
+        gy = float(rng.uniform(-dr.bg_brightness_jitter, dr.bg_brightness_jitter)) * 110.0
+        xs = np.linspace(-0.5, 0.5, w, dtype=np.float32)[None, :, None]
+        ys = np.linspace(-0.5, 0.5, h, dtype=np.float32)[:, None, None]
+        arr = arr + gx * xs + gy * ys
+
+    # Subtle Gaussian specular/glare patches (overhead LED sheen on foamboard / golf ball)
+    if dr.glare_prob > 0.0 and float(rng.random()) < dr.glare_prob:
+        n_glare = int(rng.integers(1, 3))
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        for _ in range(n_glare):
+            cx = float(rng.uniform(0.08 * w, 0.92 * w))
+            cy = float(rng.uniform(0.05 * h, 0.85 * h))
+            sig = float(rng.uniform(max(6.0, w * 0.06), max(14.0, w * 0.18)))
+            amp = float(rng.uniform(22.0, 72.0))
+            blob = amp * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sig * sig))
+            arr = arr + blob[:, :, None]
+
     if dr.pixel_noise_std > 0.0:
         arr = arr + rng.normal(0.0, dr.pixel_noise_std, size=arr.shape).astype(np.float32)
 
     out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
-    h, w, _ = out.shape
     if dr.cutout_prob > 0.0 and float(rng.random()) < dr.cutout_prob:
-        if float(rng.random()) < 0.55:
-            # Thin bar occluder simulating a wooden poke-stick or human hand entering from frame edge
-            bar_color = rng.integers(80, 210, size=(3,), dtype=np.uint8)
+        if float(rng.random()) < 0.60:
+            # Thin bar occluder simulating a wooden poke-stick / dowel or human hand entering from frame edge
+            bar_color = rng.integers(75, 225, size=(3,), dtype=np.uint8)
             if float(rng.random()) < 0.5:
-                bh = int(rng.integers(max(4, h // 24), max(7, h // 11)))
-                bw = int(rng.integers(w // 3, int(w * 0.85)))
+                bh = int(rng.integers(max(4, h // 26), max(8, h // 11)))
+                bw = int(rng.integers(w // 3, int(w * 0.88)))
                 y0 = int(rng.integers(0, max(1, h - bh)))
                 x0 = 0 if float(rng.random()) < 0.5 else max(0, w - bw)
             else:
-                bw = int(rng.integers(max(4, w // 24), max(7, w // 11)))
-                bh = int(rng.integers(h // 3, int(h * 0.85)))
+                bw = int(rng.integers(max(4, w // 26), max(8, w // 11)))
+                bh = int(rng.integers(h // 3, int(h * 0.88)))
                 x0 = int(rng.integers(0, max(1, w - bw)))
                 y0 = 0 if float(rng.random()) < 0.5 else max(0, h - bh)
             out[y0 : y0 + bh, x0 : x0 + bw, :] = bar_color
@@ -382,6 +411,7 @@ class RealRigTrayStudent:
         self.device = device
         self._rgb_hist: deque[np.ndarray] = deque(maxlen=max(2, int(cfg.rgb_history_stride) + 1))
         self._last_rgb_128: np.ndarray | None = None
+        self._last_cmd_q12: np.ndarray | None = None
         self._step_idx: int = 0
         # Buffer mapping future tick_idx -> list of predicted q12 targets for exponential temporal ensembling
         self._chunk_votes: dict[int, list[np.ndarray]] = {}
@@ -389,6 +419,7 @@ class RealRigTrayStudent:
     def reset(self) -> None:
         self._rgb_hist.clear()
         self._last_rgb_128 = None
+        self._last_cmd_q12 = None
         self._step_idx = 0
         self._chunk_votes.clear()
 
@@ -437,8 +468,19 @@ class RealRigTrayStudent:
             q_out = sum(w * v for w, v in zip(ws, votes, strict=True))
 
         self._step_idx += 1
+        q_out = np.clip(q_out, YAM_ARM12_LOWER, YAM_ARM12_UPPER)
+        # Coordinated proportional target-slew-rate cap (preserves closed-chain bimanual sync & obeys <= 60 deg/s!)
+        if float(self.cfg.max_joint_speed_deg_s) > 0.0:
+            q_ref = self._last_cmd_q12 if self._last_cmd_q12 is not None else np.asarray(q12, dtype=np.float64).reshape(12)
+            max_step = float(np.radians(self.cfg.max_joint_speed_deg_s)) / max(1.0, float(self.cfg.control_hz))
+            dq = q_out - q_ref
+            max_dq = float(np.max(np.abs(dq)))
+            if max_dq > max_step:
+                dq = dq * (max_step / max_dq)
+            q_out = np.clip(q_ref + dq, YAM_ARM12_LOWER, YAM_ARM12_UPPER)
+        self._last_cmd_q12 = q_out.copy()
         inf_ms = (time.perf_counter() - t0) * 1000.0
-        return np.clip(q_out, YAM_ARM12_LOWER, YAM_ARM12_UPPER), inf_ms
+        return q_out, inf_ms
 
     def __call__(self, rgb_hwc_uint8: np.ndarray, q12: np.ndarray, qd12: np.ndarray) -> np.ndarray:
         """Clean real-rig entrypoint: `(rgb_hwc_uint8, q12, qd12) -> q12_target` (<3 ms on GPU)."""
@@ -505,6 +547,7 @@ def _apply_tray_dynamics_dr(
     new_balls: list[BallInitSpec] = []
     for b in spec.balls:
         b_mass = float(rng.uniform(*dr.ball_mass_range))
+        b_rad = float(rng.uniform(*dr.ball_radius_range)) if dr.ball_radius_range is not None else float(b.radius)
         b_mu = float(np.clip(b.mu * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.08, 1.2))
         b_drag = float(np.clip(b.rolling_drag * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.005, 0.20))
         bc = np.asarray(b.color, dtype=np.float64) + rng.uniform(-dr.ball_color_jitter, dr.ball_color_jitter, size=3)
@@ -513,6 +556,7 @@ def _apply_tray_dynamics_dr(
             replace(
                 b,
                 mass_kg=b_mass,
+                radius=b_rad,
                 mu=b_mu,
                 rolling_drag=b_drag,
                 color=(float(bc[0]), float(bc[1]), float(bc[2])),
@@ -621,8 +665,8 @@ def _make_stage_b_env(
 ) -> TrayBallSteelEnv:
     base_spec = scenario.build_specs([seed])[0]
     rand_spec = _apply_tray_dynamics_dr(base_spec, rng, dr)
-    # Keep sim_dt = 0.0025 s identical to Stage A (100 Hz / 4 substeps -> 50 Hz / 8 substeps)
-    substeps = max(4, int(round(400.0 / float(control_hz))))
+    # Keep sim_dt <= 0.002 s (100 Hz / 5 substeps, 50 Hz / 10 substeps, 20 Hz / 25 substeps -> stable down to 0.06 kg!)
+    substeps = max(4, int(round(500.0 / float(control_hz))))
     return TrayBallSteelEnv(
         [rand_spec],
         control_hz=control_hz,
@@ -648,6 +692,18 @@ def _init_tracker(n_steps: int) -> dict[str, Any]:
     }
 
 
+def _sample_episode_photometric(rng: np.random.Generator, dr: TrayBallDRConfig) -> tuple[float, float, np.ndarray]:
+    if not dr.enabled:
+        return (1.0, 0.0, np.ones((1, 1, 3), dtype=np.float32))
+    alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter))
+    beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0)
+    ch = (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
+    if dr.color_temp_jitter > 0.0:
+        ct = float(rng.uniform(-dr.color_temp_jitter, dr.color_temp_jitter))
+        ch = ch * np.array([[[1.0 + ct, 1.0, 1.0 - ct]]], dtype=np.float32)
+    return (alpha, beta, ch)
+
+
 def collect_teacher_episodes(
     scenario: TrayScenarioSpec,
     teacher_policy_code: str,
@@ -662,6 +718,8 @@ def collect_teacher_episodes(
     keep_only_strict_clean: bool = True,
     base_rng_seed: int = 1000,
     batch_worlds: int = 12,
+    rgb_history_stride: int = 2,
+    max_joint_speed_deg_s: float = 0.0,
 ) -> tuple[list[TrayEpisodeData], dict[str, Any]]:
     """Collect heavy-DR 50 Hz / 30 Hz-camera teacher trajectories using batched GPU Newton worlds (10x faster!)."""
     audit = audit_policy_source(teacher_policy_code)
@@ -681,7 +739,7 @@ def collect_teacher_episodes(
     os.environ[GRIPPER_MODE_ENV_VAR] = gripper_mode
     os.environ[PROP_SPEC_ENV_VAR] = prop.to_json()
 
-    substeps = max(4, int(round(400.0 / float(control_hz))))
+    substeps = max(4, int(round(500.0 / float(control_hz))))
     n_steps = int(round(scenario.episode_seconds * control_hz))
 
     try:
@@ -706,20 +764,9 @@ def collect_teacher_episodes(
             obs_list = env.reset()
             _attach_overhead_model(viewer, env.model)
 
-            # Per-world randomized camera pose (shifted by world_origin), photometric tone, and 1-2 step action delay
+            # Per-world randomized camera pose (shifted by world_origin), photometric tone, and action delay
             cam_poses = [sample_overhead_d435_camera_pose(rng, dr) for _ in range(B)]
-            ep_photos = [
-                (
-                    float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter)) if dr.enabled else 1.0,
-                    float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0) if dr.enabled else 0.0,
-                    (
-                        (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
-                        if dr.enabled
-                        else np.ones((1, 1, 3), dtype=np.float32)
-                    ),
-                )
-                for _ in range(B)
-            ]
+            ep_photos = [_sample_episode_photometric(rng, dr) for _ in range(B)]
             delay_steps_list = [
                 int(rng.integers(dr.action_delay_steps_range[0], dr.action_delay_steps_range[1] + 1)) if dr.enabled else 0
                 for _ in range(B)
@@ -747,7 +794,13 @@ def collect_teacher_episodes(
             ever_dropped = np.zeros(B, dtype=bool)
             crashed = np.zeros(B, dtype=bool)
 
-            rgb_hist_deques: list[deque[np.ndarray]] = [deque(maxlen=3) for _ in range(B)]
+            rgb_hist_deques: list[deque[np.ndarray]] = [deque(maxlen=max(2, int(rgb_history_stride) + 1)) for _ in range(B)]
+            prev_cmds = [extract_q12_from_q16(obs_list[w]["q"]) for w in range(B)]
+            max_step_rad = (
+                float(np.radians(max_joint_speed_deg_s)) / max(1.0, float(control_hz))
+                if float(max_joint_speed_deg_s) > 0.0
+                else 0.0
+            )
             last_cam_tick = -1
 
             rgb_prev_bufs: list[list[np.ndarray]] = [[] for _ in range(B)]
@@ -797,6 +850,19 @@ def collect_teacher_episodes(
                     try:
                         raw_act = step_fns[w](obs)
                         q16_tgt = _parse_bimanual_action(raw_act, obs)
+                        q12_raw_w = extract_q12_from_q16(q16_tgt)
+                        if max_step_rad > 0.0:
+                            dq_w = q12_raw_w - prev_cmds[w]
+                            m_dq = float(np.max(np.abs(dq_w)))
+                            if m_dq > max_step_rad:
+                                dq_w = dq_w * (max_step_rad / m_dq)
+                            q12_cap_w = np.clip(prev_cmds[w] + dq_w, YAM_ARM12_LOWER, YAM_ARM12_UPPER)
+                            q16_tgt = q16_tgt.copy()
+                            q16_tgt[:6] = q12_cap_w[:6]
+                            q16_tgt[8:14] = q12_cap_w[6:12]
+                            prev_cmds[w] = q12_cap_w
+                        else:
+                            prev_cmds[w] = q12_raw_w
                     except Exception:
                         crashed[w] = True
                         actions_batch.append({"joint_target_q": np.asarray(obs["q"], dtype=np.float64)})
@@ -1161,14 +1227,7 @@ def evaluate_vision_student(
             cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr)
             viewer.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
 
-            ep_alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter)) if dr.enabled else 1.0
-            ep_beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0) if dr.enabled else 0.0
-            ep_ch = (
-                (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
-                if dr.enabled
-                else np.ones((1, 1, 3), dtype=np.float32)
-            )
-            ep_photo = (ep_alpha, ep_beta, ep_ch)
+            ep_photo = _sample_episode_photometric(rng, dr)
 
             delay_steps = (
                 int(rng.integers(dr.action_delay_steps_range[0], dr.action_delay_steps_range[1] + 1))
@@ -1345,14 +1404,7 @@ def collect_filtered_dagger_r1(
             cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr)
             viewer.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
 
-            ep_alpha = float(1.0 + rng.uniform(-dr.contrast_jitter, dr.contrast_jitter)) if dr.enabled else 1.0
-            ep_beta = float(rng.uniform(-dr.brightness_jitter, dr.brightness_jitter) * 255.0) if dr.enabled else 0.0
-            ep_ch = (
-                (1.0 + rng.uniform(-dr.channel_gain_jitter, dr.channel_gain_jitter, size=(1, 1, 3))).astype(np.float32)
-                if dr.enabled
-                else np.ones((1, 1, 3), dtype=np.float32)
-            )
-            ep_photo = (ep_alpha, ep_beta, ep_ch)
+            ep_photo = _sample_episode_photometric(rng, dr)
 
             delay_steps = (
                 int(rng.integers(dr.action_delay_steps_range[0], dr.action_delay_steps_range[1] + 1))
@@ -1376,6 +1428,7 @@ def collect_filtered_dagger_r1(
 
             try:
                 teacher_step_fn = _instantiate_policy(teacher_policy_code, 1)[0]
+                prev_t_cmd = extract_q12_from_q16(obs_list[0]["q"])
                 for step_idx in range(n_steps):
                     if scenario.step_hook is not None:
                         scenario.step_hook(env, step_idx, env._sim_time, obs_list, tracker)
@@ -1395,16 +1448,24 @@ def collect_filtered_dagger_r1(
                         rgb_hist.append(aug_128)
                         last_cam_tick = cam_tick
 
-                    # Query teacher on visited state for clean recovery label
+                    # Query teacher on visited state for clean recovery label (coordinated hardware slew cap if set)
                     t_raw = teacher_step_fn(obs)
                     t_q16 = _parse_bimanual_action(t_raw, obs)
                     t_q12 = extract_q12_from_q16(t_q16)
+                    q12_now = extract_q12_from_q16(obs["q"])
+                    if float(student.cfg.max_joint_speed_deg_s) > 0.0:
+                        max_s = float(np.radians(student.cfg.max_joint_speed_deg_s)) / max(1.0, float(control_hz))
+                        dq_t = t_q12 - prev_t_cmd
+                        m_t = float(np.max(np.abs(dq_t)))
+                        if m_t > max_s:
+                            dq_t = dq_t * (max_s / m_t)
+                        t_q12 = np.clip(prev_t_cmd + dq_t, YAM_ARM12_LOWER, YAM_ARM12_UPPER)
+                    prev_t_cmd = t_q12.copy()
 
                     # Roll out student (or beta-blended 70% student / 30% teacher) to stay near recoverable manifold
                     prev_rgb = rgb_hist[0]
                     curr_rgb = rgb_hist[-1]
                     proprio_38 = extract_tray_proprio(obs)
-                    q12_now = extract_q12_from_q16(obs["q"])
                     s_q12, _ = student.step_with_proprio(curr_rgb, proprio_38, q12_now, is_new_camera_frame=is_new_cam)
 
                     # Reject any outlier teacher command that jumps > 0.25 rad in a single 50 Hz tick
@@ -1428,8 +1489,9 @@ def collect_filtered_dagger_r1(
             except Exception:
                 crashed = True
 
-            # Only keep clean recovery segments of >= 40 ticks (0.8 s) where the ball stayed on tray
-            if (not crashed) and len(rgb_curr_buf) >= 40:
+            # Only keep clean recovery segments of >= 0.8 s where the ball stayed on tray
+            min_seg_ticks = max(12, int(round(0.8 * control_hz)))
+            if (not crashed) and len(rgb_curr_buf) >= min_seg_ticks:
                 n_kept_segments += 1
                 kept.append(
                     TrayEpisodeData(
@@ -1802,6 +1864,7 @@ def run_tray_ball_distillation(
     batch_size: int = 128,
     lr: float = 6e-4,
     control_hz: float = 50.0,
+    max_joint_speed_deg_s: float = 0.0,
     gripper_mode: str = "linear_parallel",
     prop_spec: PropSpec | None = None,
     dr: TrayBallDRConfig | None = None,
@@ -1814,9 +1877,29 @@ def run_tray_ball_distillation(
     scenario = get_tray_scenario(scenario_name)
     dr_cfg = dr or TrayBallDRConfig(enabled=True)
     prop = prop_spec or PropSpec()
-    cfg = TrayStudentConfig(control_hz=control_hz, gripper_mode=gripper_mode)
+    # At 20 Hz (50 ms/tick), every tick receives a fresh 30 Hz camera frame -> stride=1 gives crisp 50 ms velocity SNR
+    if float(control_hz) <= 25.0:
+        cfg = TrayStudentConfig(
+            control_hz=control_hz,
+            gripper_mode=gripper_mode,
+            chunk_size=4,
+            exec_steps=1,
+            temporal_ensemble_k=1.60,
+            rgb_history_stride=1,
+            max_joint_speed_deg_s=float(max_joint_speed_deg_s),
+        )
+    else:
+        cfg = TrayStudentConfig(
+            control_hz=control_hz,
+            gripper_mode=gripper_mode,
+            max_joint_speed_deg_s=float(max_joint_speed_deg_s),
+        )
 
-    print(f"\n=== Stage B Distillation: {scenario_name} | teacher={teacher_label} | demos={num_demos} | gripper={gripper_mode} ===", flush=True)
+    print(
+        f"\n=== Stage B Distillation: {scenario_name} | teacher={teacher_label} | demos={num_demos} | "
+        f"hz={control_hz:.1f} | max_spd={max_joint_speed_deg_s:.1f} deg/s | gripper={gripper_mode} ===",
+        flush=True,
+    )
     (out / "teacher_policy.py").write_text(teacher_code, encoding="utf-8")
 
     # 1. Collect heavy-DR teacher episodes on strictly disjoint train seeds [710_000 ..]
@@ -1833,6 +1916,8 @@ def run_tray_ball_distillation(
         device=device,
         keep_only_strict_clean=keep_only_strict_clean,
         base_rng_seed=1000,
+        rgb_history_stride=cfg.rgb_history_stride,
+        max_joint_speed_deg_s=cfg.max_joint_speed_deg_s,
     )
 
     # Disjoint held-out eval seeds (strictly unseen during demo collection & DAgger!)
@@ -1855,6 +1940,8 @@ def run_tray_ball_distillation(
             device=device,
             keep_only_strict_clean=False,
             base_rng_seed=1000,
+            rgb_history_stride=cfg.rgb_history_stride,
+            max_joint_speed_deg_s=cfg.max_joint_speed_deg_s,
         )
 
     # 2. Train BC 50 Hz Vision Student
@@ -1996,7 +2083,17 @@ def _cli() -> None:
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--control-hz", type=float, default=50.0)
+    parser.add_argument("--max-joint-speed-deg-s", type=float, default=0.0, help="Optional hardware joint speed cap (deg/s)")
     parser.add_argument("--gripper-mode", choices=["linear_parallel", "crank"], default="linear_parallel")
+    # Real-world DR overrides
+    parser.add_argument("--real-rig-dr", action="store_true", help="Enable wider real-world sim-to-real visual/pose DR preset")
+    parser.add_argument("--cam-pos-jitter-m", type=float, default=None)
+    parser.add_argument("--cam-tilt-jitter-deg", type=float, default=None)
+    parser.add_argument("--tray-mass-dr-min", type=float, default=None)
+    parser.add_argument("--tray-mass-dr-max", type=float, default=None)
+    parser.add_argument("--ball-radius-dr-min", type=float, default=None)
+    parser.add_argument("--ball-radius-dr-max", type=float, default=None)
+    parser.add_argument("--cutout-prob", type=float, default=None)
     # One-command physical prop overrides (for when real matte black board & matte orange golf ball arrive!)
     parser.add_argument("--prop-spec-json", default=None)
     parser.add_argument("--tray-depth-x", type=float, default=None)
@@ -2032,6 +2129,44 @@ def _cli() -> None:
     }
     prop = PropSpec.from_dict({**base_prop.to_dict(), **overrides})
 
+    dr_kwargs: dict[str, Any] = {"enabled": True}
+    if args.real_rig_dr:
+        dr_kwargs.update(
+            {
+                "cam_pos_jitter_m": 0.025,
+                "cam_tilt_jitter_deg": 6.0,
+                "tray_shade_range": (0.04, 0.28),
+                "ball_color_jitter": 0.14,
+                "brightness_jitter": 0.28,
+                "contrast_jitter": 0.28,
+                "channel_gain_jitter": 0.16,
+                "color_temp_jitter": 0.12,
+                "bg_brightness_jitter": 0.20,
+                "glare_prob": 0.35,
+                "pixel_noise_std": 7.0,
+                "cutout_prob": 0.40,
+                "tray_mass_range": (0.06, 0.30),
+                "ball_mass_range": (0.003, 0.050),
+                "ball_radius_range": (0.0200, 0.0215),
+                "action_delay_steps_range": (0, 0) if float(args.control_hz) <= 25.0 else (1, 2),
+            }
+        )
+    if args.cam_pos_jitter_m is not None:
+        dr_kwargs["cam_pos_jitter_m"] = float(args.cam_pos_jitter_m)
+    if args.cam_tilt_jitter_deg is not None:
+        dr_kwargs["cam_tilt_jitter_deg"] = float(args.cam_tilt_jitter_deg)
+    if args.tray_mass_dr_min is not None or args.tray_mass_dr_max is not None:
+        lo = float(args.tray_mass_dr_min if args.tray_mass_dr_min is not None else dr_kwargs.get("tray_mass_range", TRAY_MASS_DR_RANGE)[0])
+        hi = float(args.tray_mass_dr_max if args.tray_mass_dr_max is not None else dr_kwargs.get("tray_mass_range", TRAY_MASS_DR_RANGE)[1])
+        dr_kwargs["tray_mass_range"] = (lo, hi)
+    if args.ball_radius_dr_min is not None or args.ball_radius_dr_max is not None:
+        lo = float(args.ball_radius_dr_min if args.ball_radius_dr_min is not None else 0.0200)
+        hi = float(args.ball_radius_dr_max if args.ball_radius_dr_max is not None else 0.0215)
+        dr_kwargs["ball_radius_range"] = (lo, hi)
+    if args.cutout_prob is not None:
+        dr_kwargs["cutout_prob"] = float(args.cutout_prob)
+    dr_cfg = TrayBallDRConfig(**dr_kwargs)
+
     summary = run_tray_ball_distillation(
         args.scenario,
         teacher_code,
@@ -2045,8 +2180,10 @@ def _cli() -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         control_hz=args.control_hz,
+        max_joint_speed_deg_s=args.max_joint_speed_deg_s,
         gripper_mode=args.gripper_mode,
         prop_spec=prop,
+        dr=dr_cfg,
         device=args.device,
     )
     print(json.dumps(summary, indent=2))
