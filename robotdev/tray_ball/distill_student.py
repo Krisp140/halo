@@ -90,6 +90,7 @@ class TrayBallDRConfig:
     ball_radius_range: tuple[float, float] | None = None  # optional e.g. (0.020, 0.0215) for 40-43 mm
     tray_mass_range: tuple[float, float] = TRAY_MASS_DR_RANGE  # [0.20, 0.45] kg
     friction_drag_jitter_frac: float = 0.30  # +/-30% rolling drag & friction
+    rolling_drag_range: tuple[float, float] | None = None  # optional explicit rolling_drag range (e.g. (0.01, 0.06) for slick golf ball)
     arm_kp_jitter_frac: float = 0.15  # +/-15% arm kp
     # Action delay DR (1-2 steps at 50 Hz = 20-40 ms; 0-1 steps at 20 Hz = 0-50 ms)
     action_delay_steps_range: tuple[int, int] = (1, 2)
@@ -591,7 +592,10 @@ def _apply_tray_dynamics_dr(
         b_mass = float(rng.uniform(*dr.ball_mass_range))
         b_rad = float(rng.uniform(*dr.ball_radius_range)) if dr.ball_radius_range is not None else float(b.radius)
         b_mu = float(np.clip(b.mu * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.08, 1.2))
-        b_drag = float(np.clip(b.rolling_drag * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.005, 0.20))
+        if dr.rolling_drag_range is not None:
+            b_drag = float(rng.uniform(*dr.rolling_drag_range))
+        else:
+            b_drag = float(np.clip(b.rolling_drag * rng.uniform(1.0 - dr.friction_drag_jitter_frac, 1.0 + dr.friction_drag_jitter_frac), 0.005, 0.20))
         bc = np.asarray(b.color, dtype=np.float64) + rng.uniform(-dr.ball_color_jitter, dr.ball_color_jitter, size=3)
         bc = np.clip(bc, 0.02, 1.0)
         new_balls.append(
@@ -1102,11 +1106,13 @@ class TrayChunkDataset(Dataset):
         *,
         augment: bool = True,
         dr: TrayBallDRConfig | None = None,
+        obs_delay_lead_steps: int = 0,
     ) -> None:
         self.episodes = episodes
         self.chunk_size = int(chunk_size)
         self.augment = augment
         self.dr = dr or TrayBallDRConfig(enabled=False)
+        self.obs_delay_lead_steps = max(0, int(obs_delay_lead_steps))
         self.indices: list[tuple[int, int]] = []
         # Oversample active-motion & high-velocity recovery ticks so live pokes & velocity damping get sharp gradients
         q_all = np.concatenate([ep.q12_target for ep in episodes], axis=0)
@@ -1131,8 +1137,11 @@ class TrayChunkDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         ep_i, t = self.indices[idx]
         ep = self.episodes[ep_i]
-        p_img = ep.rgb_prev[t]
-        c_img = ep.rgb_curr[t]
+        # Predictive latency compensation (learned Smith predictor): feed frames from `t - lead`
+        # to predict the verbatim teacher's action at `t`, canceling end-to-end camera+motor delay!
+        t_obs = max(0, t - self.obs_delay_lead_steps)
+        p_img = ep.rgb_prev[t_obs]
+        c_img = ep.rgb_curr[t_obs]
 
         if self.augment and self.dr.enabled:
             # Consistent photometric + small spatial translation (+/-6 px) across prev/curr forces
@@ -1160,14 +1169,14 @@ class TrayChunkDataset(Dataset):
 
         pair = np.stack([p_img, c_img], axis=0)  # (2, H, W, 3)
         pair_f = np.transpose(pair, (0, 3, 1, 2)).astype(np.float32) * (1.0 / 255.0)
-        proprio = ep.proprio[t].astype(np.float32)
+        proprio = ep.proprio[t_obs].astype(np.float32)
 
         t_len = len(ep.q12_target)
         chunk = np.zeros((self.chunk_size, TRAY_ACTION_DIM), dtype=np.float32)
         for k in range(self.chunk_size):
             tk = min(t + k, t_len - 1)
             chunk[k] = ep.q12_target[tk]
-        ball_aux = ep.ball_aux[t].astype(np.float32)
+        ball_aux = ep.ball_aux[t_obs].astype(np.float32)
 
         return torch.from_numpy(pair_f), torch.from_numpy(proprio), torch.from_numpy(chunk), torch.from_numpy(ball_aux)
 
@@ -1194,6 +1203,7 @@ def train_vision_student(
     lr: float = 6e-4,
     weight_decay: float = 1e-4,
     init_model: TrayBallVisionStudent | None = None,
+    obs_delay_lead_steps: int = 0,
     device: str = "cuda",
 ) -> tuple[TrayBallVisionStudent, dict[str, Any]]:
     """Train (or fine-tune for DAgger) the 50 Hz ResNet-18 + SpatialSoftmax + ACT vision student."""
@@ -1208,7 +1218,13 @@ def train_vision_student(
     else:
         model = init_model.to(dev)
 
-    ds = TrayChunkDataset(episodes, chunk_size=cfg.chunk_size, augment=True, dr=dr)
+    ds = TrayChunkDataset(
+        episodes,
+        chunk_size=cfg.chunk_size,
+        augment=True,
+        dr=dr,
+        obs_delay_lead_steps=obs_delay_lead_steps,
+    )
     n_workers = min(12, os.cpu_count() or 4)
     loader = DataLoader(
         ds,
@@ -2000,6 +2016,9 @@ def run_tray_ball_distillation(
     control_hz: float = 50.0,
     max_joint_speed_deg_s: float = 0.0,
     crop_u_range: tuple[float, float] | None = None,
+    temporal_ensemble_k: float | None = None,
+    obs_delay_lead_steps: int = 0,
+    eval_action_delay_range: tuple[int, int] | None = None,
     gripper_mode: str = "linear_parallel",
     prop_spec: PropSpec | None = None,
     dr: TrayBallDRConfig | None = None,
@@ -2024,7 +2043,7 @@ def run_tray_ball_distillation(
             gripper_mode=gripper_mode,
             chunk_size=4,
             exec_steps=1,
-            temporal_ensemble_k=1.60,
+            temporal_ensemble_k=float(temporal_ensemble_k) if temporal_ensemble_k is not None else 1.60,
             rgb_history_stride=1,
             max_joint_speed_deg_s=float(max_joint_speed_deg_s),
             crop_u_range=eff_crop,
@@ -2033,6 +2052,7 @@ def run_tray_ball_distillation(
         cfg = TrayStudentConfig(
             control_hz=control_hz,
             gripper_mode=gripper_mode,
+            temporal_ensemble_k=float(temporal_ensemble_k) if temporal_ensemble_k is not None else 1.40,
             max_joint_speed_deg_s=float(max_joint_speed_deg_s),
             crop_u_range=eff_crop,
         )
@@ -2046,7 +2066,11 @@ def run_tray_ball_distillation(
 
     # 1. Collect heavy-DR teacher episodes on strictly disjoint train seeds [710_000 ..]
     # Note: eval_dr_cfg NEVER enables init_state_dr so held-out eval stays 100% canonical!
-    eval_dr_cfg = replace(dr_cfg, init_state_dr=False)
+    eval_dr_cfg = replace(
+        dr_cfg,
+        init_state_dr=False,
+        action_delay_steps_range=eval_action_delay_range if eval_action_delay_range is not None else dr_cfg.action_delay_steps_range,
+    )
     demo_seeds = list(range(710_000, 710_000 + num_demos))
     episodes, collect_stats = collect_teacher_episodes(
         scenario,
@@ -2133,6 +2157,7 @@ def run_tray_ball_distillation(
         epochs=bc_epochs,
         batch_size=batch_size,
         lr=lr,
+        obs_delay_lead_steps=obs_delay_lead_steps,
         device=device,
     )
     bc_ckpt = save_student_checkpoint(
@@ -2195,6 +2220,7 @@ def run_tray_ball_distillation(
                 batch_size=batch_size,
                 lr=lr * 0.25,
                 init_model=bc_model,
+                obs_delay_lead_steps=obs_delay_lead_steps,
                 device=device,
             )
             dag_ckpt = save_student_checkpoint(
@@ -2279,6 +2305,7 @@ def _cli() -> None:
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--control-hz", type=float, default=50.0)
     parser.add_argument("--max-joint-speed-deg-s", type=float, default=0.0, help="Optional hardware joint speed cap (deg/s)")
+    parser.add_argument("--temporal-ensemble-k", type=float, default=None, help="Optional temporal ensembling decay k (higher = snappier, less lag)")
     parser.add_argument("--gripper-mode", choices=["linear_parallel", "crank"], default="linear_parallel")
     # Real-world DR overrides
     parser.add_argument("--real-rig-dr", action="store_true", help="Enable wider real-world sim-to-real visual/pose DR preset")
@@ -2288,6 +2315,13 @@ def _cli() -> None:
     parser.add_argument("--tray-mass-dr-max", type=float, default=None)
     parser.add_argument("--ball-radius-dr-min", type=float, default=None)
     parser.add_argument("--ball-radius-dr-max", type=float, default=None)
+    parser.add_argument("--rolling-drag-min", type=float, default=None)
+    parser.add_argument("--rolling-drag-max", type=float, default=None)
+    parser.add_argument("--action-delay-min", type=int, default=None)
+    parser.add_argument("--action-delay-max", type=int, default=None)
+    parser.add_argument("--eval-action-delay-min", type=int, default=None)
+    parser.add_argument("--eval-action-delay-max", type=int, default=None)
+    parser.add_argument("--obs-delay-lead-steps", type=int, default=0, help="Learned Smith-predictor lead (ticks) to cancel pipeline delay")
     parser.add_argument("--cutout-prob", type=float, default=None)
     parser.add_argument("--crop-u-min", type=float, default=None, help="Proportional left horizontal crop (e.g. 0.1875 = u=240/1280)")
     parser.add_argument("--crop-u-max", type=float, default=None, help="Proportional right horizontal crop (e.g. 0.84375 = u=1080/1280)")
@@ -2383,9 +2417,26 @@ def _cli() -> None:
         lo = float(args.ball_radius_dr_min if args.ball_radius_dr_min is not None else 0.0200)
         hi = float(args.ball_radius_dr_max if args.ball_radius_dr_max is not None else 0.0215)
         dr_kwargs["ball_radius_range"] = (lo, hi)
+    if args.rolling_drag_min is not None or args.rolling_drag_max is not None:
+        lo = float(args.rolling_drag_min if args.rolling_drag_min is not None else 0.01)
+        hi = float(args.rolling_drag_max if args.rolling_drag_max is not None else 0.06)
+        dr_kwargs["rolling_drag_range"] = (lo, hi)
+    if args.action_delay_min is not None or args.action_delay_max is not None:
+        d_def = dr_kwargs.get("action_delay_steps_range", (1, 2))
+        lo_d = int(args.action_delay_min if args.action_delay_min is not None else d_def[0])
+        hi_d = int(args.action_delay_max if args.action_delay_max is not None else d_def[1])
+        dr_kwargs["action_delay_steps_range"] = (lo_d, hi_d)
     if args.cutout_prob is not None:
         dr_kwargs["cutout_prob"] = float(args.cutout_prob)
     dr_cfg = TrayBallDRConfig(**dr_kwargs)
+
+    eval_delay_range: tuple[int, int] | None = None
+    if args.eval_action_delay_min is not None or args.eval_action_delay_max is not None:
+        d_def = dr_cfg.action_delay_steps_range
+        eval_delay_range = (
+            int(args.eval_action_delay_min if args.eval_action_delay_min is not None else d_def[0]),
+            int(args.eval_action_delay_max if args.eval_action_delay_max is not None else d_def[1]),
+        )
 
     summary = run_tray_ball_distillation(
         args.scenario,
@@ -2402,6 +2453,9 @@ def _cli() -> None:
         control_hz=args.control_hz,
         max_joint_speed_deg_s=args.max_joint_speed_deg_s,
         crop_u_range=crop_u,
+        temporal_ensemble_k=args.temporal_ensemble_k,
+        obs_delay_lead_steps=args.obs_delay_lead_steps,
+        eval_action_delay_range=eval_delay_range,
         gripper_mode=args.gripper_mode,
         prop_spec=prop,
         dr=dr_cfg,
