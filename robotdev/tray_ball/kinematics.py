@@ -44,7 +44,7 @@ TRAY_GRASP_SPAN_M: float = 0.350
 
 
 def _make_side_grasp_rot(yaw_deg: float, flip_z: bool) -> np.ndarray:
-    """Build mirror-symmetric link_6 grasp orientation: +Z_l6 inward onto tray edge, +X_l6 vertical."""
+    """Build mirror-symmetric link_6 grasp orientation for stock crank gripper (+X_l6 vertical)."""
     th = float(np.radians(yaw_deg))
     z_ax = np.array([np.cos(th), np.sin(th), 0.0], dtype=np.float64)
     x_ax = np.array([0.0, 0.0, -1.0 if flip_z else 1.0], dtype=np.float64)
@@ -52,9 +52,40 @@ def _make_side_grasp_rot(yaw_deg: float, flip_z: bool) -> np.ndarray:
     return np.column_stack([x_ax, y_ax, z_ax])
 
 
-# Verified mirror-symmetric grasps: 0.00 mm IK error and >0.20 rad joint-limit margin across +/-14 deg roll/pitch.
+# Verified mirror-symmetric grasps:
+# - Crank (Stage A default): 0.00 mm IK error and >0.20 rad joint-limit margin across +/-14 deg roll/pitch.
 R_LEFT_GRASP = _make_side_grasp_rot(-20.0, flip_z=False)
 R_RIGHT_GRASP = _make_side_grasp_rot(+20.0, flip_z=True)
+# - Real-rig unmodified yam_linear_4310.xml (vertical jaws along +/-X_l6, outward D405 on +Y_l6, j6 = -/+90 deg, yaw = -/+35 deg):
+R_LEFT_GRASP_LINEAR = _make_side_grasp_rot(-35.0, flip_z=True)
+R_RIGHT_GRASP_LINEAR = _make_side_grasp_rot(+35.0, flip_z=False)
+
+
+def get_grasp_orientations(gripper_mode: str | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(R_left_grasp, R_right_grasp)` matching the active gripper mode."""
+    mode = get_active_gripper_mode(gripper_mode)
+    if mode == "linear_parallel":
+        return R_LEFT_GRASP_LINEAR, R_RIGHT_GRASP_LINEAR
+    return R_LEFT_GRASP, R_RIGHT_GRASP
+
+
+def resolve_nominal_tray_center(
+    tray_center: np.ndarray | None = None,
+    *,
+    prop_spec: PropSpec | None = None,
+) -> np.ndarray:
+    """Resolve effective tray center, honoring PropSpec.tray_nominal_center when default/None is passed."""
+    prop = get_active_prop_spec(prop_spec)
+    if tray_center is None:
+        return (
+            np.asarray(prop.tray_nominal_center, dtype=np.float64)
+            if prop.tray_nominal_center is not None
+            else TRAY_NOMINAL_CENTER.copy()
+        )
+    c = np.asarray(tray_center, dtype=np.float64)
+    if prop.tray_nominal_center is not None and np.allclose(c, TRAY_NOMINAL_CENTER, atol=1e-4):
+        return np.asarray(prop.tray_nominal_center, dtype=np.float64)
+    return c
 
 
 def tray_rpy_to_rot(roll: float, pitch: float, yaw: float = 0.0) -> np.ndarray:
@@ -106,19 +137,22 @@ def tray_pose_to_hand_targets(
     pitch: float,
     yaw: float = 0.0,
     *,
+    gripper_mode: str | None = None,
     prop_spec: PropSpec | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute rigidly coupled (left_pos, left_quat, right_pos, right_quat) with ZERO tearing drift."""
     prop = get_active_prop_spec(prop_spec)
+    R_left, R_right = get_grasp_orientations(gripper_mode)
     half_span = prop.grasp_span_m * 0.5
-    g_left = np.array([0.0, +half_span, 0.0], dtype=np.float64)
-    g_right = np.array([0.0, -half_span, 0.0], dtype=np.float64)
+    gx = float(prop.grasp_x_local)
+    g_left = np.array([gx, +half_span, 0.0], dtype=np.float64)
+    g_right = np.array([gx, -half_span, 0.0], dtype=np.float64)
     c = np.asarray(tray_center, dtype=np.float64)
     R_tray = tray_rpy_to_rot(roll, pitch, yaw)
     left_pos = c + R_tray @ g_left
     right_pos = c + R_tray @ g_right
-    left_quat = rot_to_quat(R_tray @ R_LEFT_GRASP)
-    right_quat = rot_to_quat(R_tray @ R_RIGHT_GRASP)
+    left_quat = rot_to_quat(R_tray @ R_left)
+    right_quat = rot_to_quat(R_tray @ R_right)
     return left_pos, left_quat, right_pos, right_quat
 
 
@@ -137,8 +171,12 @@ def solve_bimanual_tray_pose_q16(
 ) -> np.ndarray:
     """Solve exact 16-DOF closed-chain bimanual YAM joint posture for a given tray pose."""
     mode = get_active_gripper_mode(gripper_mode)
+    prop = get_active_prop_spec(prop_spec)
     tcp_off = get_tcp_offset(mode)
-    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(tray_center, roll, pitch, yaw, prop_spec=prop_spec)
+    c = resolve_nominal_tray_center(tray_center, prop_spec=prop)
+    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(
+        c, roll, pitch, yaw, gripper_mode=mode, prop_spec=prop
+    )
     ql = np.asarray(q_init_left[:6] if q_init_left is not None else YAM_HOME_Q[:6], dtype=np.float64).copy()
     qr = np.asarray(q_init_right[:6] if q_init_right is not None else YAM_HOME_Q[:6], dtype=np.float64).copy()
     for _ in range(iters):
@@ -167,7 +205,7 @@ def solve_bimanual_tray_pose_q16(
     return np.concatenate([make_yam_arm_action(ql, gripper), make_yam_arm_action(qr, gripper)])
 
 
-_CACHED_TRAY_HOME_Q16: dict[tuple[str, float], np.ndarray] = {}
+_CACHED_TRAY_HOME_Q16: dict[tuple[Any, ...], np.ndarray] = {}
 
 
 def tray_home_q16(
@@ -182,14 +220,19 @@ def tray_home_q16(
     """Return the exact 16-DOF YAM posture holding the tray cleanly at `tray_center`."""
     mode = get_active_gripper_mode(gripper_mode)
     prop = get_active_prop_spec(prop_spec)
+    c = resolve_nominal_tray_center(tray_center, prop_spec=prop)
     if tray_center is None and roll == 0.0 and pitch == 0.0 and yaw == 0.0:
-        key = (mode, round(prop.grasp_span_m, 5))
+        key = (
+            mode,
+            round(prop.grasp_span_m, 5),
+            round(prop.grasp_x_local, 5),
+            tuple(round(float(v), 5) for v in c),
+        )
         if key not in _CACHED_TRAY_HOME_Q16:
             _CACHED_TRAY_HOME_Q16[key] = solve_bimanual_tray_pose_q16(
-                TRAY_NOMINAL_CENTER, 0.0, 0.0, 0.0, gripper_mode=mode, prop_spec=prop
+                c, 0.0, 0.0, 0.0, gripper_mode=mode, prop_spec=prop
             )
         return _CACHED_TRAY_HOME_Q16[key].copy()
-    c = TRAY_NOMINAL_CENTER if tray_center is None else np.asarray(tray_center, dtype=np.float64)
     return solve_bimanual_tray_pose_q16(c, roll, pitch, yaw, gripper_mode=mode, prop_spec=prop)
 
 
@@ -216,11 +259,14 @@ def solve_bimanual_tray_ik(
     force stays near zero while smoothly tracking roll and pitch tilts at 50-100 Hz.
     """
     mode = get_active_gripper_mode(gripper_mode)
+    prop = get_active_prop_spec(prop_spec)
     tcp_off = get_tcp_offset(mode)
-    c = TRAY_NOMINAL_CENTER if tray_center is None else np.asarray(tray_center, dtype=np.float64)
+    c = resolve_nominal_tray_center(tray_center, prop_spec=prop)
+    gx = float(prop.grasp_x_local)
+    # Clamp tray center so TCP x = c[0] + gx remains inside comfortable reach [0.25, 0.37] m
     c = np.array(
         [
-            float(np.clip(c[0], 0.25, 0.37)),
+            float(np.clip(c[0], 0.25 - gx, 0.37 - gx)),
             float(np.clip(c[1], -0.05, 0.05)),
             float(np.clip(c[2], 0.17, 0.27)),
         ],
@@ -230,7 +276,9 @@ def solve_bimanual_tray_ik(
     p_clamped = float(np.clip(pitch, -max_tilt_rad, max_tilt_rad))
     y_clamped = float(np.clip(yaw, -0.12, 0.12))
 
-    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(c, r_clamped, p_clamped, y_clamped, prop_spec=prop_spec)
+    l_pos, l_quat, r_pos, r_quat = tray_pose_to_hand_targets(
+        c, r_clamped, p_clamped, y_clamped, gripper_mode=mode, prop_spec=prop
+    )
     ql = np.asarray(obs["left"]["q"][:6], dtype=np.float64).copy()
     qr = np.asarray(obs["right"]["q"][:6], dtype=np.float64).copy()
 

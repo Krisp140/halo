@@ -38,6 +38,7 @@ from robotdev.tray_ball.kinematics import (
     TRAY_GRASP_SPAN_M,
     TRAY_LEFT_GRASP_LOCAL,
     TRAY_RIGHT_GRASP_LOCAL,
+    get_grasp_orientations,
     rot_to_tray_rpy,
     tray_home_q16,
     tray_rpy_to_rot,
@@ -115,6 +116,7 @@ class TrayBallWorldSpec:
     tray_mass_kg: float = TRAY_MASS_NOMINAL
     tray_com_offset_xy: tuple[float, float] = (0.0, 0.0)  # asymmetric mass offset on tray
     tray_color: tuple[float, float, float] = TRAY_COLOR_RGB
+    table_color: tuple[float, float, float] | None = None  # optional visual tabletop color DR (e.g. warm tan wood desk)
     obstacles: tuple[TrayObstacleSpec, ...] = ()
     arm_kp_scale: float = 1.0
     arm_friction_scale: float = 1.0
@@ -171,8 +173,9 @@ class TrayBallSteelEnv:
         self._tray_half_y = self.prop_spec.tray_half_y
         self._tray_half_z = self.prop_spec.tray_half_z
         self._grasp_span_m = self.prop_spec.grasp_span_m
-        self._g_left_local = np.array([0.0, +0.5 * self._grasp_span_m, 0.0], dtype=np.float64)
-        self._g_right_local = np.array([0.0, -0.5 * self._grasp_span_m, 0.0], dtype=np.float64)
+        self._g_left_local = np.array([self.prop_spec.grasp_x_local, +0.5 * self._grasp_span_m, 0.0], dtype=np.float64)
+        self._g_right_local = np.array([self.prop_spec.grasp_x_local, -0.5 * self._grasp_span_m, 0.0], dtype=np.float64)
+        self._r_left_grasp, self._r_right_grasp = get_grasp_orientations(self.gripper_mode)
         self._tray_mass_scale = self.prop_spec.tray_mass_kg / TRAY_MASS_NOMINAL
         self._ball_mass_scale = self.prop_spec.ball_mass_kg / BALL_MASS_NOMINAL
         self._ball_radius_override = (
@@ -235,8 +238,46 @@ class TrayBallSteelEnv:
                 wb.shape_gap[si] = 0.002
                 wb.shape_flags[si] &= ~collide_flag
 
-            # Initialize arms cleanly at the exact tray pose (including tilted_start_recovery!)
+            # Optional real-rig visual overlays (zero-collision):
+            # 1) White/light-gray wrist-camera mount box on link_6 (+Y_link6 outward side, clear of board!)
+            # 2) Tabletop/desk surface visual color (supports warm tan wood desk + gray/dark tones under DR)
+            if not hide_visuals:
+                vis_only_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0, gap=0.0, is_solid=False)
+                if self.gripper_mode == "linear_parallel":
+                    for arm_idx in range(2):
+                        l6_b = arm_idx * self._bodies_per_arm + YAM_LINK6_LOCAL_BODY
+                        s_before = len(wb.shape_body)
+                        wb.add_shape_box(
+                            l6_b,
+                            xform=wp.transform((0.0, 0.068, 0.072), wp.quat_identity()),
+                            hx=0.022,
+                            hy=0.015,
+                            hz=0.018,
+                            cfg=vis_only_cfg,
+                            color=(0.86, 0.87, 0.89),
+                            label=f"wrist_cam_mount_{arm_idx}",
+                        )
+                        for si_v in range(s_before, len(wb.shape_body)):
+                            wb.shape_flags[si_v] &= ~collide_flag
+                if spec.table_color is not None:
+                    s_before = len(wb.shape_body)
+                    wb.add_shape_box(
+                        -1,
+                        xform=wp.transform((0.30, 0.0, 0.001), wp.quat_identity()),
+                        hx=0.95,
+                        hy=0.95,
+                        hz=0.001,
+                        cfg=vis_only_cfg,
+                        color=tuple(float(c) for c in spec.table_color),
+                        label="tabletop_visual",
+                    )
+                    for si_v in range(s_before, len(wb.shape_body)):
+                        wb.shape_flags[si_v] &= ~collide_flag
+
+            # Initialize arms cleanly at the exact tray pose (honor PropSpec.tray_nominal_center when set!)
             tc = np.asarray(spec.tray_center, dtype=np.float64)
+            if self.prop_spec.tray_nominal_center is not None and np.allclose(tc, TRAY_NOMINAL_CENTER, atol=1e-4):
+                tc = np.asarray(self.prop_spec.tray_nominal_center, dtype=np.float64)
             r0, p0, y0 = spec.init_tray_rpy
             q_init = tray_home_q16(tc, r0, p0, y0, gripper_mode=self.gripper_mode, prop_spec=self.prop_spec)
             if self.gripper_mode == "linear_parallel":
@@ -483,7 +524,9 @@ class TrayBallSteelEnv:
             # If agent tears hands apart > 45 mm beyond tray width, physical grasp slips/breaks!
             grasp_active = drift < 0.045
             if grasp_active:
-                for arm_idx, (g_loc, R_hand) in enumerate(((self._g_left_local, R_LEFT_GRASP), (self._g_right_local, R_RIGHT_GRASP))):
+                for arm_idx, (g_loc, R_hand) in enumerate(
+                    ((self._g_left_local, self._r_left_grasp), (self._g_right_local, self._r_right_grasp))
+                ):
                     l6 = b0 + arm_idx * self._bodies_per_arm + YAM_LINK6_LOCAL_BODY
                     l6p = bq[l6, :3].astype(np.float64)
                     l6R = quat_to_rot(bq[l6, 3:7].astype(np.float64))
@@ -510,7 +553,12 @@ class TrayBallSteelEnv:
 
                     R_des_tray = l6R @ R_hand.T
                     rot_err = orientation_error(tR, R_des_tray)
-                    tau_rot = (2.5 * m_scale) * rot_err + (0.065 * m_scale) * (l6w - tw)
+                    if abs(self.prop_spec.grasp_x_local) > 1e-4:
+                        # Forward-clamped board (`grasp_x_local != 0`) resists cantilever gravity torque rigidly
+                        # between the two 41 N linear_4310 parallel jaws (<0.6 deg sag, explicit-Euler stable at sim_dt<=2ms!)
+                        tau_rot = (12.0 * m_scale) * rot_err + (0.12 * m_scale) * (l6w - tw)
+                    else:
+                        tau_rot = (2.5 * m_scale) * rot_err + (0.065 * m_scale) * (l6w - tw)
 
                     bf[tray_gb, :3] += f_lin.astype(np.float32)
                     bf[tray_gb, 3:6] += (np.cross(r_tray, f_lin) + tau_rot).astype(np.float32)

@@ -60,7 +60,11 @@ def get_active_gripper_mode(explicit: str | None = None) -> str:
 
 @dataclass(frozen=True)
 class PropSpec:
-    """Parameterized physical tray & ball measurements for one-command real-prop re-distillation."""
+    """Parameterized physical tray & ball measurements for one-command real-prop re-distillation.
+
+    When optional grasp/center overrides (`grasp_span_override_m`, `grasp_x_local`,
+    `tray_nominal_center`) are None / 0.0, all Stage A defaults are preserved bit-for-bit.
+    """
 
     tray_depth_x: float = 0.26
     tray_width_y: float = 0.34
@@ -68,6 +72,9 @@ class PropSpec:
     tray_mass_kg: float = 0.30
     ball_radius_m: float = 0.020
     ball_mass_kg: float = 0.035
+    grasp_span_override_m: float | None = None
+    grasp_x_local: float = 0.0
+    tray_nominal_center: tuple[float, float, float] | None = None
 
     @property
     def tray_half_x(self) -> float:
@@ -83,11 +90,27 @@ class PropSpec:
 
     @property
     def grasp_span_m(self) -> float:
-        # Grasp pads sit 5 mm outside each nominal tray edge (0.34 m tray -> 0.350 m span)
+        if self.grasp_span_override_m is not None:
+            return float(self.grasp_span_override_m)
+        # Default Stage A: grasp pads sit 5 mm outside each nominal tray edge (0.34 m tray -> 0.350 m span)
         return self.tray_width_y + 0.010
 
-    def to_dict(self) -> dict[str, float]:
-        return {k: float(v) for k, v in asdict(self).items()}
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "tray_depth_x": float(self.tray_depth_x),
+            "tray_width_y": float(self.tray_width_y),
+            "tray_thickness_z": float(self.tray_thickness_z),
+            "tray_mass_kg": float(self.tray_mass_kg),
+            "ball_radius_m": float(self.ball_radius_m),
+            "ball_mass_kg": float(self.ball_mass_kg),
+            "grasp_x_local": float(self.grasp_x_local),
+            "grasp_span_m": float(self.grasp_span_m),
+        }
+        if self.grasp_span_override_m is not None:
+            d["grasp_span_override_m"] = float(self.grasp_span_override_m)
+        if self.tray_nominal_center is not None:
+            d["tray_nominal_center"] = [float(v) for v in self.tray_nominal_center]
+        return d
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True)
@@ -96,8 +119,27 @@ class PropSpec:
     def from_dict(cls, data: dict[str, Any] | None) -> PropSpec:
         if not data:
             return cls()
-        fields = ("tray_depth_x", "tray_width_y", "tray_thickness_z", "tray_mass_kg", "ball_radius_m", "ball_mass_kg")
-        kwargs = {k: float(data[k]) for k in fields if k in data and data[k] is not None}
+        float_fields = (
+            "tray_depth_x",
+            "tray_width_y",
+            "tray_thickness_z",
+            "tray_mass_kg",
+            "ball_radius_m",
+            "ball_mass_kg",
+            "grasp_x_local",
+        )
+        kwargs: dict[str, Any] = {k: float(data[k]) for k in float_fields if k in data and data[k] is not None}
+        # Accept either explicit `grasp_span_override_m` or `grasp_span_m` (when it differs from default width+0.010)
+        if data.get("grasp_span_override_m") is not None:
+            kwargs["grasp_span_override_m"] = float(data["grasp_span_override_m"])
+        elif data.get("grasp_span_m") is not None:
+            w_y = float(kwargs.get("tray_width_y", cls.tray_width_y))
+            span_val = float(data["grasp_span_m"])
+            if abs(span_val - (w_y + 0.010)) > 1e-6:
+                kwargs["grasp_span_override_m"] = span_val
+        if data.get("tray_nominal_center") is not None:
+            tc = data["tray_nominal_center"]
+            kwargs["tray_nominal_center"] = (float(tc[0]), float(tc[1]), float(tc[2]))
         return cls(**kwargs)
 
     @classmethod

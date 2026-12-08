@@ -265,3 +265,92 @@ def test_linear_parallel_tcp_prop_spec_and_student_wrapper(tmp_path) -> None:
     out = pol(np.zeros((720, 1280, 3), dtype=np.uint8), np.zeros(12), np.zeros(12))
     assert out.shape == (12,)
     assert np.all(np.isfinite(out))
+
+
+def test_v2_vertical_linear_4310_grasp_forward_clamp_and_wide_crop(tmp_path) -> None:
+    """Confirm v2 vertical linear_4310 jaws (j6=0, yaw=+-35 deg), forward-bite PropSpec, and wide u-crop persistence."""
+    from robotdev.tray_ball.distill_student import (
+        TrayBallVisionStudent,
+        TrayStudentConfig,
+        crop_overhead_for_student,
+        load_student_policy,
+        save_student_checkpoint,
+    )
+    from robotdev.tray_ball.kinematics import (
+        R_LEFT_GRASP_LINEAR,
+        R_RIGHT_GRASP_LINEAR,
+        get_grasp_orientations,
+        resolve_nominal_tray_center,
+        solve_bimanual_tray_pose_q16,
+        tray_pose_to_hand_targets,
+    )
+    from robotdev.tray_ball.rig_spec import PropSpec
+
+    # 1. Stage A default PropSpec remains untouched
+    p_def = PropSpec()
+    assert p_def.grasp_x_local == 0.0
+    assert p_def.grasp_span_override_m is None
+    assert p_def.tray_nominal_center is None
+
+    # 2. Outward-D405 vertical linear_4310 grasp on unmodified yam_linear_4310.xml:
+    #    Left: +X_l6 = [0, 0, -1], +Y_l6 outward (+Y), j6_L = -90 deg
+    #    Right: +X_l6 = [0, 0, +1], +Y_l6 outward (-Y), j6_R = +90 deg
+    r_l, r_r = get_grasp_orientations("linear_parallel")
+    assert np.allclose(r_l, R_LEFT_GRASP_LINEAR)
+    assert np.allclose(r_r, R_RIGHT_GRASP_LINEAR)
+    assert np.allclose(r_l[:, 0], [0.0, 0.0, -1.0], atol=1e-6)
+    assert np.allclose(r_r[:, 0], [0.0, 0.0, +1.0], atol=1e-6)
+    assert r_l[1, 1] > 0.7 and r_r[1, 1] < -0.7, "Wrist camera (+Y_l6) must point outward away from board"
+    assert np.allclose(r_l[:, 2], [np.cos(np.radians(-35.0)), np.sin(np.radians(-35.0)), 0.0], atol=1e-6)
+    assert np.allclose(r_r[:, 2], [np.cos(np.radians(+35.0)), np.sin(np.radians(+35.0)), 0.0], atol=1e-6)
+
+    # 3. 14" x 11" forward-side clamping PropSpec round-trips & places TCPs at x=0.32, y=+-0.163, z=0.22 with j6 = -/+90 deg
+    prop = PropSpec(
+        tray_depth_x=0.2794,
+        tray_width_y=0.3556,
+        tray_thickness_z=0.005,
+        tray_mass_kg=0.12,
+        ball_radius_m=0.02135,
+        ball_mass_kg=0.045,
+        grasp_span_override_m=0.326,
+        grasp_x_local=0.10,
+        tray_nominal_center=(0.22, 0.0, 0.22),
+    )
+    assert PropSpec.from_dict(prop.to_dict()) == prop
+    assert abs(prop.grasp_span_m - 0.326) < 1e-9
+    c = resolve_nominal_tray_center(prop_spec=prop)
+    assert np.allclose(c, [0.22, 0.0, 0.22], atol=1e-6)
+    p_l, _, p_r, _ = tray_pose_to_hand_targets(c, 0.0, 0.0, 0.0, gripper_mode="linear_parallel", prop_spec=prop)
+    assert np.allclose(p_l, [0.32, +0.163, 0.22], atol=1e-6)
+    assert np.allclose(p_r, [0.32, -0.163, 0.22], atol=1e-6)
+
+    q16 = solve_bimanual_tray_pose_q16(c, 0.0, 0.0, 0.0, gripper_mode="linear_parallel", prop_spec=prop, iters=25)
+    assert abs(float(np.degrees(q16[5])) - (-90.0)) < 1.0, f"Expected left j6 ~ -90 deg, got {np.degrees(q16[5]):.2f} deg"
+    assert abs(float(np.degrees(q16[13])) - (+90.0)) < 1.0, f"Expected right j6 ~ +90 deg, got {np.degrees(q16[13]):.2f} deg"
+
+    # 4. Wide horizontal D435 crop u in [240, 1080] persists in checkpoint config & metadata
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[:, 250:1070, 0] = 200  # signal inside [240, 1080], outside old center-square [280, 1000] edges
+    cropped = crop_overhead_for_student(img, image_size=128, crop_u_range=(0.1875, 0.84375))
+    assert cropped.shape == (128, 128, 3)
+    assert cropped[:, 2, 0].mean() > 150 and cropped[:, -3, 0].mean() > 150
+
+    cfg = TrayStudentConfig(
+        backbone="light_cnn",
+        gripper_mode="linear_parallel",
+        control_hz=20.0,
+        max_joint_speed_deg_s=60.0,
+        crop_u_range=(0.1875, 0.84375),
+    )
+    model = TrayBallVisionStudent(cfg)
+    ckpt = save_student_checkpoint(
+        model,
+        cfg,
+        tmp_path / "student_v2.pt",
+        metadata={"prop_spec": prop.to_dict(), "crop_u_range": list(cfg.crop_u_range)},
+    )
+    pol = load_student_policy(ckpt, device="cpu")
+    assert pol.cfg.crop_u_range == (0.1875, 0.84375)
+    assert pol.prop_spec == prop
+    out = pol(img, np.zeros(12), np.zeros(12))
+    assert out.shape == (12,) and np.all(np.isfinite(out))
