@@ -92,6 +92,7 @@ class TrayBallDRConfig:
     friction_drag_jitter_frac: float = 0.30  # +/-30% rolling drag & friction
     rolling_drag_range: tuple[float, float] | None = None  # optional explicit rolling_drag range (e.g. (0.01, 0.06) for slick golf ball)
     arm_kp_jitter_frac: float = 0.15  # +/-15% arm kp
+    wrist_kp_override: float | None = None  # optional j5/j6 kp center (e.g. 30.0 matching physical rig)
     # Action delay DR (1-2 steps at 50 Hz = 20-40 ms; 0-1 steps at 20 Hz = 0-50 ms)
     action_delay_steps_range: tuple[int, int] = (1, 2)
     # Simulated RealSense D435 camera refresh rate (30 Hz)
@@ -637,6 +638,7 @@ def _apply_tray_dynamics_dr(
         table_color=table_color,
         arm_kp_scale=kp_scale,
         arm_friction_scale=fric_scale,
+        wrist_kp_override=dr.wrist_kp_override if dr.wrist_kp_override is not None else spec.wrist_kp_override,
     )
 
 
@@ -1119,7 +1121,7 @@ class TrayChunkDataset(Dataset):
         q_med = np.median(q_all, axis=0)
         for ep_i, ep in enumerate(episodes):
             t_len = len(ep.proprio)
-            for t in range(t_len):
+            for t in range(self.obs_delay_lead_steps, t_len):
                 self.indices.append((ep_i, t))
                 tilt_mag = float(np.max(np.abs(ep.q12_target[t] - q_med)))
                 dq_mag = float(np.max(np.abs(ep.q12_target[t] - ep.q12_curr[t])))
@@ -1363,6 +1365,8 @@ def evaluate_vision_student(
             delay_buf = ActionDelayBuffer(delay_steps, np.asarray(obs_list[0]["q"], dtype=np.float64))
 
             n_steps = int(round(scenario.episode_seconds * control_hz))
+            final_2s_start = max(0, n_steps - int(round(2.0 * control_hz)))
+            final_2s_err_xy: list[tuple[float, float]] = []
             tracker = _init_tracker(n_steps)
             peak_tear = peak_acc = peak_tilt = peak_contact = peak_joint = peak_ball_spd = 0.0
             ever_dropped = False
@@ -1430,7 +1434,11 @@ def evaluate_vision_student(
                 tol = float(obs_list[0]["goal"].get("target_radius_m", 0.030))
                 if tgt is not None:
                     bl = bo["local_pos"]
-                    if bo["on_tray"] and float(np.hypot(bl[0] - float(tgt[0]), bl[1] - float(tgt[1]))) <= tol:
+                    dx_t = float(bl[0]) - float(tgt[0])
+                    dy_t = float(bl[1]) - float(tgt[1])
+                    if step_idx >= final_2s_start and bo["on_tray"]:
+                        final_2s_err_xy.append((dx_t, dy_t))
+                    if bo["on_tray"] and float(np.hypot(dx_t, dy_t)) <= tol:
                         tracker["at_target_steps"][0] += 1
 
             lim = scenario.safety_limits
@@ -1458,6 +1466,13 @@ def evaluate_vision_student(
             )
             geom_ok = bool(raw_ok_list[0])
             strict_ok = bool(geom_ok and force_ok)
+            if final_2s_err_xy and not ever_dropped:
+                err_arr = np.asarray(final_2s_err_xy, dtype=np.float64)
+                f2_rms_cm = float(np.sqrt(np.mean(err_arr[:, 0] ** 2 + err_arr[:, 1] ** 2)) * 100.0)
+                f2_osc_amp_cm = float(0.5 * max(np.ptp(err_arr[:, 0]), np.ptp(err_arr[:, 1])) * 100.0)
+            else:
+                f2_rms_cm = float("nan")
+                f2_osc_amp_cm = float("nan")
             wm = dict(w_metrics[0])
             wm.update(
                 {
@@ -1468,6 +1483,8 @@ def evaluate_vision_student(
                     "peak_tray_ang_acc_rad_s2": round(peak_acc, 2),
                     "peak_tray_tilt_deg": round(peak_tilt, 2),
                     "delay_steps": delay_steps,
+                    "final_2s_rms_cm": (round(f2_rms_cm, 3) if np.isfinite(f2_rms_cm) else None),
+                    "final_2s_osc_amp_cm": (round(f2_osc_amp_cm, 3) if np.isfinite(f2_osc_amp_cm) else None),
                 }
             )
             per_world.append(wm)
@@ -1480,6 +1497,8 @@ def evaluate_vision_student(
     force_rate = sum(1 for w in per_world if w["force_ok"]) / n
     mean_inf = float(np.mean(all_inf_ms)) if all_inf_ms else 0.0
     p99_inf = float(np.percentile(all_inf_ms, 99)) if all_inf_ms else 0.0
+    rms_vals = [w["final_2s_rms_cm"] for w in per_world if w.get("final_2s_rms_cm") is not None]
+    amp_vals = [w["final_2s_osc_amp_cm"] for w in per_world if w.get("final_2s_osc_amp_cm") is not None]
     return {
         "num_worlds": len(per_world),
         "strict_sr": round(strict_sr, 4),
@@ -1490,6 +1509,8 @@ def evaluate_vision_student(
         "p99_inference_ms": round(p99_inf, 3),
         "max_tearing_drift_mm": round(max((w["peak_tearing_drift_mm"] for w in per_world), default=0.0), 2),
         "max_tray_ang_acc_rad_s2": round(max((w["peak_tray_ang_acc_rad_s2"] for w in per_world), default=0.0), 2),
+        "final_2s_rms_cm": (round(float(np.mean(rms_vals)), 3) if rms_vals else None),
+        "final_2s_osc_amp_cm": (round(float(np.mean(amp_vals)), 3) if amp_vals else None),
         "per_world": per_world,
     }
 
@@ -1549,6 +1570,8 @@ def collect_filtered_dagger_r1(
             delay_buf = ActionDelayBuffer(delay_steps, np.asarray(obs_list[0]["q"], dtype=np.float64))
 
             n_steps = int(round(scenario.episode_seconds * control_hz))
+            final_2s_start = max(0, n_steps - int(round(2.0 * control_hz)))
+            final_2s_err_xy: list[tuple[float, float]] = []
             tracker = _init_tracker(n_steps)
             rgb_hist: deque[np.ndarray] = deque(maxlen=max(2, int(student.cfg.rgb_history_stride) + 1))
             last_cam_tick = -1
@@ -2317,6 +2340,8 @@ def _cli() -> None:
     parser.add_argument("--ball-radius-dr-max", type=float, default=None)
     parser.add_argument("--rolling-drag-min", type=float, default=None)
     parser.add_argument("--rolling-drag-max", type=float, default=None)
+    parser.add_argument("--arm-kp-jitter-frac", type=float, default=None)
+    parser.add_argument("--wrist-kp", type=float, default=None, help="Optional nominal j5/j6 kp override (e.g. 30.0)")
     parser.add_argument("--action-delay-min", type=int, default=None)
     parser.add_argument("--action-delay-max", type=int, default=None)
     parser.add_argument("--eval-action-delay-min", type=int, default=None)
@@ -2421,6 +2446,10 @@ def _cli() -> None:
         lo = float(args.rolling_drag_min if args.rolling_drag_min is not None else 0.01)
         hi = float(args.rolling_drag_max if args.rolling_drag_max is not None else 0.06)
         dr_kwargs["rolling_drag_range"] = (lo, hi)
+    if args.arm_kp_jitter_frac is not None:
+        dr_kwargs["arm_kp_jitter_frac"] = float(args.arm_kp_jitter_frac)
+    if args.wrist_kp is not None:
+        dr_kwargs["wrist_kp_override"] = float(args.wrist_kp)
     if args.action_delay_min is not None or args.action_delay_max is not None:
         d_def = dr_kwargs.get("action_delay_steps_range", (1, 2))
         lo_d = int(args.action_delay_min if args.action_delay_min is not None else d_def[0])

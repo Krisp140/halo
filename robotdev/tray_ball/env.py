@@ -120,6 +120,7 @@ class TrayBallWorldSpec:
     obstacles: tuple[TrayObstacleSpec, ...] = ()
     arm_kp_scale: float = 1.0
     arm_friction_scale: float = 1.0
+    wrist_kp_override: float | None = None  # optional j5/j6 kp center (e.g. 30.0 to match real-rig wrist stiffness)
     gripper_mu: float = GRIPPER_MU_NOMINAL
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -223,7 +224,12 @@ class TrayBallSteelEnv:
                     dof = q_off + j
                     wb.joint_target_mode[dof] = int(newton.JointTargetMode.POSITION)
                     if j < 6:
-                        wb.joint_target_ke[dof] = float(ARM_KP_NOMINAL[j] * spec.arm_kp_scale)
+                        kp_nom = (
+                            float(spec.wrist_kp_override)
+                            if (spec.wrist_kp_override is not None and j >= 4)
+                            else float(ARM_KP_NOMINAL[j])
+                        )
+                        wb.joint_target_ke[dof] = float(kp_nom * spec.arm_kp_scale)
                         # Blend nominal velocity damping with measured joint friction
                         wb.joint_target_kd[dof] = float(
                             ARM_KD_NOMINAL[j] + 0.5 * ARM_FRICTION_NOMINAL[j] * spec.arm_friction_scale
