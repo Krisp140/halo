@@ -44,6 +44,7 @@ import torchvision.models as tv_models
 from robotdev.student.vision_env import ActionDelayBuffer
 from robotdev.tray_ball.env import BallInitSpec, TrayBallSteelEnv, TrayBallWorldSpec
 from robotdev.tray_ball.rig_spec import (
+    ARM_SPACING_M,
     BALL_MASS_DR_RANGE,
     GRIPPER_MODE_ENV_VAR,
     LEFT_BASE_POS,
@@ -55,6 +56,7 @@ from robotdev.tray_ball.rig_spec import (
     get_active_gripper_mode,
     get_tcp_offset,
     opencv_optical_to_viewer_gl,
+    resolve_overhead_camera_spec,
 )
 from robotdev.tray_ball.scenarios import TrayScenarioSpec, get_tray_scenario
 
@@ -93,6 +95,8 @@ class TrayBallDRConfig:
     rolling_drag_range: tuple[float, float] | None = None  # optional explicit rolling_drag range (e.g. (0.01, 0.06) for slick golf ball)
     arm_kp_jitter_frac: float = 0.15  # +/-15% arm kp
     wrist_kp_override: float | None = None  # optional j5/j6 kp center (e.g. 30.0 matching physical rig)
+    arm_kp_override: tuple[float, ...] | None = None  # optional 6-joint nominal kp center (e.g. (80,120,120,30,30,30))
+    arm_kd_override: tuple[float, ...] | None = None  # optional 6-joint nominal kd center (e.g. (6,9,9,2,1.8,1.8))
     # Action delay DR (1-2 steps at 50 Hz = 20-40 ms; 0-1 steps at 20 Hz = 0-50 ms)
     action_delay_steps_range: tuple[int, int] = (1, 2)
     # Simulated RealSense D435 camera refresh rate (30 Hz)
@@ -196,13 +200,17 @@ def build_proprio_from_raw_joints(
     qd12: np.ndarray,
     *,
     gripper_mode: str = "linear_parallel",
+    arm_spacing_m: float = ARM_SPACING_M,
 ) -> np.ndarray:
     """Compute exact 38-D proprioception vector from raw real-rig (q12, qd12) via analytical YAM FK."""
     q = np.asarray(q12, dtype=np.float64).reshape(12)
     qd = np.asarray(qd12, dtype=np.float64).reshape(12)
     tcp_off = get_tcp_offset(gripper_mode)
-    l_pos, l_quat = yam_fk(q[:6], LEFT_BASE_POS, tcp_offset=tcp_off)
-    r_pos, r_quat = yam_fk(q[6:12], RIGHT_BASE_POS, tcp_offset=tcp_off)
+    half_span = 0.5 * float(arm_spacing_m)
+    left_base = np.array([0.0, +half_span, 0.0], dtype=np.float64)
+    right_base = np.array([0.0, -half_span, 0.0], dtype=np.float64)
+    l_pos, l_quat = yam_fk(q[:6], left_base, tcp_offset=tcp_off)
+    r_pos, r_quat = yam_fk(q[6:12], right_base, tcp_offset=tcp_off)
     return np.concatenate(
         [
             q.astype(np.float32),
@@ -443,6 +451,8 @@ class RealRigTrayStudent:
         self.model = model.to(device).eval()
         self.cfg = cfg
         self.device = device
+        self.metadata: dict[str, Any] = {}
+        self.prop_spec: PropSpec = PropSpec()
         self._rgb_hist: deque[np.ndarray] = deque(maxlen=max(2, int(cfg.rgb_history_stride) + 1))
         self._last_rgb_128: np.ndarray | None = None
         self._last_cmd_q12: np.ndarray | None = None
@@ -524,7 +534,12 @@ class RealRigTrayStudent:
         """Clean real-rig entrypoint: `(rgb_hwc_uint8, q12, qd12) -> q12_target` (<3 ms on GPU)."""
         q12_arr = np.asarray(q12, dtype=np.float64).reshape(12)
         qd12_arr = np.asarray(qd12, dtype=np.float64).reshape(12)
-        proprio = build_proprio_from_raw_joints(q12_arr, qd12_arr, gripper_mode=self.cfg.gripper_mode)
+        proprio = build_proprio_from_raw_joints(
+            q12_arr,
+            qd12_arr,
+            gripper_mode=self.cfg.gripper_mode,
+            arm_spacing_m=self.prop_spec.arm_spacing_m,
+        )
         q_target, _ = self.step_with_proprio(rgb_hwc_uint8, proprio, q12_arr)
         return q_target
 
@@ -586,7 +601,8 @@ def _apply_tray_dynamics_dr(
         return spec
     shade = float(rng.uniform(*dr.tray_shade_range))
     tray_tint = rng.uniform(-0.02, 0.02, size=3)
-    tray_color = tuple(float(np.clip(shade + tray_tint[i], 0.04, 0.30)) for i in range(3))
+    max_tray_rgb = max(0.30, float(dr.tray_shade_range[1]) + 0.04)
+    tray_color = tuple(float(np.clip(shade + tray_tint[i], 0.04, max_tray_rgb)) for i in range(3))
 
     new_balls: list[BallInitSpec] = []
     for b in spec.balls:
@@ -639,16 +655,20 @@ def _apply_tray_dynamics_dr(
         arm_kp_scale=kp_scale,
         arm_friction_scale=fric_scale,
         wrist_kp_override=dr.wrist_kp_override if dr.wrist_kp_override is not None else spec.wrist_kp_override,
+        arm_kp_override=dr.arm_kp_override if dr.arm_kp_override is not None else spec.arm_kp_override,
+        arm_kd_override=dr.arm_kd_override if dr.arm_kd_override is not None else spec.arm_kd_override,
     )
 
 
 def sample_overhead_d435_camera_pose(
     rng: np.random.Generator,
     dr: TrayBallDRConfig,
+    prop_spec: PropSpec | None = None,
 ) -> tuple[tuple[float, float, float], float, float]:
     """Sample calibrated RealSense D435 overhead pose with +/-20 mm shift & +/-5 deg tilt about table pivot."""
-    base_pos = np.array(OVERHEAD_CAMERA_SPEC.pos, dtype=np.float64)
-    base_R = OVERHEAD_CAMERA_SPEC.rot_matrix.copy()
+    cam_spec = resolve_overhead_camera_spec(prop_spec)
+    base_pos = np.array(cam_spec.pos, dtype=np.float64)
+    base_R = cam_spec.rot_matrix.copy()
     if dr.enabled:
         pivot = np.array([0.30, 0.0, 0.0], dtype=np.float64)
         # Random small tilt about table pivot (+/-5 deg in pitch/roll/yaw)
@@ -869,7 +889,7 @@ def collect_teacher_episodes(
             _attach_overhead_model(viewer, env.model)
 
             # Per-world randomized camera pose (shifted by world_origin), photometric tone, and action delay
-            cam_poses = [sample_overhead_d435_camera_pose(rng, dr) for _ in range(B)]
+            cam_poses = [sample_overhead_d435_camera_pose(rng, dr, prop_spec=prop) for _ in range(B)]
             ep_photos = [_sample_episode_photometric(rng, dr) for _ in range(B)]
             ep_spatials = [_sample_episode_spatial_lighting(rng, dr) for _ in range(B)]
             delay_steps_list = [
@@ -1351,7 +1371,7 @@ def evaluate_vision_student(
             obs_list = env.reset()
             student.reset()
             _attach_overhead_model(viewer, env.model)
-            cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr)
+            cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr, prop_spec=prop)
             viewer.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
 
             ep_photo = _sample_episode_photometric(rng, dr)
@@ -1556,7 +1576,7 @@ def collect_filtered_dagger_r1(
             obs_list = env.reset()
             student.reset()
             _attach_overhead_model(viewer, env.model)
-            cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr)
+            cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr, prop_spec=prop)
             viewer.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
 
             ep_photo = _sample_episode_photometric(rng, dr)
@@ -1767,7 +1787,7 @@ def render_student_rollout_mp4(
 
     v_ov = _create_overhead_viewer(320, 180)
     _attach_overhead_model(v_ov, env.model)
-    cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr_cfg)
+    cam_pos, cam_pitch, cam_yaw = sample_overhead_d435_camera_pose(rng, dr_cfg, prop_spec=prop)
     v_ov.set_camera(wp.vec3(*cam_pos), cam_pitch, cam_yaw)
 
     n_steps = int(round(scenario.episode_seconds * student.cfg.control_hz))
@@ -2123,7 +2143,9 @@ def run_tray_ball_distillation(
         dbg_rng = np.random.default_rng(42)
         dbg_spec = scenario.build_specs([750_000])[0]
         if dr_cfg.table_wood_dr:
-            dbg_spec = replace(dbg_spec, table_color=(0.64, 0.53, 0.41))
+            dbg_spec = replace(dbg_spec, table_color=(0.52, 0.40, 0.29))
+        if dr_cfg.tray_shade_range[1] > 0.40:
+            dbg_spec = replace(dbg_spec, tray_color=(0.28, 0.31, 0.32))
         dbg_env = TrayBallSteelEnv(
             [dbg_spec],
             control_hz=control_hz,
@@ -2137,7 +2159,7 @@ def run_tray_ball_distillation(
         dbg_env.reset()
         dbg_v = _create_overhead_viewer(320, 180)
         _attach_overhead_model(dbg_v, dbg_env.model)
-        cpos, cpitch, cyaw = sample_overhead_d435_camera_pose(dbg_rng, clean_dr)
+        cpos, cpitch, cyaw = sample_overhead_d435_camera_pose(dbg_rng, clean_dr, prop_spec=prop)
         dbg_v.set_camera(wp.vec3(*cpos), cpitch, cyaw)
         dbg_img = _render_overhead_128(
             dbg_v, dbg_env, 0.0, image_size=cfg.image_size, crop_u_range=cfg.crop_u_range
@@ -2342,6 +2364,11 @@ def _cli() -> None:
     parser.add_argument("--rolling-drag-max", type=float, default=None)
     parser.add_argument("--arm-kp-jitter-frac", type=float, default=None)
     parser.add_argument("--wrist-kp", type=float, default=None, help="Optional nominal j5/j6 kp override (e.g. 30.0)")
+    parser.add_argument("--arm-kp", default=None, help="Optional comma-separated 6-joint nominal kp center (e.g. 80,120,120,30,30,30)")
+    parser.add_argument("--arm-kd", default=None, help="Optional comma-separated 6-joint nominal kd center (e.g. 6,9,9,2,1.8,1.8)")
+    parser.add_argument("--tray-shade-min", type=float, default=None, help="Optional min tray gray shade DR (e.g. 0.06)")
+    parser.add_argument("--tray-shade-max", type=float, default=None, help="Optional max tray gray shade DR (e.g. 0.58 for bright overhead LEDs)")
+    parser.add_argument("--glare-prob", type=float, default=None, help="Optional overhead specular glare probability (e.g. 0.45)")
     parser.add_argument("--action-delay-min", type=int, default=None)
     parser.add_argument("--action-delay-max", type=int, default=None)
     parser.add_argument("--eval-action-delay-min", type=int, default=None)
@@ -2363,6 +2390,9 @@ def _cli() -> None:
     parser.add_argument("--tray-center-x", type=float, default=None, help="Optional nominal tray world center X (e.g. 0.22 m)")
     parser.add_argument("--tray-center-y", type=float, default=None, help="Optional nominal tray world center Y (default 0.0)")
     parser.add_argument("--tray-center-z", type=float, default=None, help="Optional nominal tray world center Z (e.g. 0.22 m)")
+    parser.add_argument("--arm-spacing-m", type=float, default=None, help="Optional physical left-to-right YAM arm base spacing in meters (default 0.60)")
+    parser.add_argument("--overhead-cam-pos", default=None, help="Optional calibrated overhead D435 pos override as x,y,z meters")
+    parser.add_argument("--overhead-cam-quat-wxyz", default=None, help="Optional calibrated overhead D435 quat_wxyz override as w,x,y,z")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
 
@@ -2387,9 +2417,20 @@ def _cli() -> None:
             "ball_mass_kg": args.ball_mass_kg,
             "grasp_x_local": args.grasp_x_local,
             "grasp_span_override_m": args.grasp_span_m,
+            "arm_spacing_m": args.arm_spacing_m,
         }.items()
         if v is not None
     }
+    if args.overhead_cam_pos is not None:
+        cp_vals = [float(x.strip()) for x in str(args.overhead_cam_pos).split(",")]
+        if len(cp_vals) != 3:
+            raise ValueError(f"--overhead-cam-pos expects 3 comma-separated floats, got {args.overhead_cam_pos!r}")
+        overrides["overhead_cam_pos"] = cp_vals
+    if args.overhead_cam_quat_wxyz is not None:
+        cq_vals = [float(x.strip()) for x in str(args.overhead_cam_quat_wxyz).split(",")]
+        if len(cq_vals) != 4:
+            raise ValueError(f"--overhead-cam-quat-wxyz expects 4 comma-separated floats, got {args.overhead_cam_quat_wxyz!r}")
+        overrides["overhead_cam_quat_wxyz"] = cq_vals
     if args.tray_center_x is not None or args.tray_center_y is not None or args.tray_center_z is not None:
         base_tc = base_prop.tray_nominal_center or (0.30, 0.0, 0.21)
         overrides["tray_nominal_center"] = [
@@ -2450,6 +2491,23 @@ def _cli() -> None:
         dr_kwargs["arm_kp_jitter_frac"] = float(args.arm_kp_jitter_frac)
     if args.wrist_kp is not None:
         dr_kwargs["wrist_kp_override"] = float(args.wrist_kp)
+    if args.arm_kp is not None:
+        kp_vals = tuple(float(x.strip()) for x in str(args.arm_kp).split(","))
+        if len(kp_vals) != 6:
+            raise ValueError(f"--arm-kp expects 6 comma-separated floats, got {args.arm_kp!r}")
+        dr_kwargs["arm_kp_override"] = kp_vals
+    if args.arm_kd is not None:
+        kd_vals = tuple(float(x.strip()) for x in str(args.arm_kd).split(","))
+        if len(kd_vals) != 6:
+            raise ValueError(f"--arm-kd expects 6 comma-separated floats, got {args.arm_kd!r}")
+        dr_kwargs["arm_kd_override"] = kd_vals
+    if args.tray_shade_min is not None or args.tray_shade_max is not None:
+        s_def = dr_kwargs.get("tray_shade_range", (0.06, 0.24))
+        lo_s = float(args.tray_shade_min if args.tray_shade_min is not None else s_def[0])
+        hi_s = float(args.tray_shade_max if args.tray_shade_max is not None else s_def[1])
+        dr_kwargs["tray_shade_range"] = (lo_s, hi_s)
+    if args.glare_prob is not None:
+        dr_kwargs["glare_prob"] = float(args.glare_prob)
     if args.action_delay_min is not None or args.action_delay_max is not None:
         d_def = dr_kwargs.get("action_delay_steps_range", (1, 2))
         lo_d = int(args.action_delay_min if args.action_delay_min is not None else d_def[0])

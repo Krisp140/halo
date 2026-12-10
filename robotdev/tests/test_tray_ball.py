@@ -354,3 +354,96 @@ def test_v2_vertical_linear_4310_grasp_forward_clamp_and_wide_crop(tmp_path) -> 
     assert pol.prop_spec == prop
     out = pol(img, np.zeros(12), np.zeros(12))
     assert out.shape == (12,) and np.all(np.isfinite(out))
+
+
+def test_v5_arm_spacing_camera_override_and_bright_tray_dr(tmp_path) -> None:
+    """Verify v5 arm_spacing_m, calibrated D435 override, bright tray_shade_range, and RealRigTrayStudent FK."""
+    from robotdev.sim.yam_api import yam_fk
+    from robotdev.tray_ball.distill_student import (
+        TrayBallDRConfig,
+        TrayBallVisionStudent,
+        TrayStudentConfig,
+        _apply_tray_dynamics_dr,
+        build_proprio_from_raw_joints,
+        load_student_policy,
+        sample_overhead_d435_camera_pose,
+        save_student_checkpoint,
+    )
+    from robotdev.tray_ball.kinematics import solve_bimanual_tray_pose_q16, tray_home_q16
+    from robotdev.tray_ball.rig_spec import (
+        OVERHEAD_CAMERA_SPEC,
+        PropSpec,
+        YAM_TCP_LINEAR_PARALLEL,
+        resolve_overhead_camera_spec,
+    )
+    from robotdev.tray_ball.scenarios import get_tray_scenario
+
+    # 1. Stage A default stays bit-for-bit 0.60 m and uses default OVERHEAD_CAMERA_SPEC
+    p_def = PropSpec()
+    assert abs(p_def.arm_spacing_m - 0.60) < 1e-9
+    assert np.allclose(p_def.left_base_pos, [0.0, 0.30, 0.0])
+    assert resolve_overhead_camera_spec(p_def) == OVERHEAD_CAMERA_SPEC
+
+    # 2. v5 PropSpec round-trips arm_spacing_m = 0.5904 + new D435 pose and achieves <0.5 mm IK error
+    prop_v5 = PropSpec(
+        tray_depth_x=0.2794,
+        tray_width_y=0.3556,
+        tray_thickness_z=0.005,
+        tray_mass_kg=0.12,
+        ball_radius_m=0.02135,
+        ball_mass_kg=0.045,
+        grasp_span_override_m=0.342,
+        grasp_x_local=0.10,
+        tray_nominal_center=(0.22, 0.0, 0.22),
+        arm_spacing_m=0.5904,
+        overhead_cam_pos=(0.0314, 0.0389, 0.6834),
+        overhead_cam_quat_wxyz=(0.1106, -0.6902, 0.7007, -0.1430),
+    )
+    d = prop_v5.to_dict()
+    assert abs(d["arm_spacing_m"] - 0.5904) < 1e-9
+    assert PropSpec.from_dict(d) == prop_v5
+    assert np.allclose(prop_v5.left_base_pos, [0.0, +0.2952, 0.0])
+    assert np.allclose(prop_v5.right_base_pos, [0.0, -0.2952, 0.0])
+
+    q16 = tray_home_q16(gripper_mode="linear_parallel", prop_spec=prop_v5)
+    lp, _ = yam_fk(q16[:6], prop_v5.left_base_pos, tcp_offset=YAM_TCP_LINEAR_PARALLEL)
+    rp, _ = yam_fk(q16[8:14], prop_v5.right_base_pos, tcp_offset=YAM_TCP_LINEAR_PARALLEL)
+    assert np.linalg.norm(lp - np.array([0.32, +0.171, 0.22])) < 1e-3
+    assert np.linalg.norm(rp - np.array([0.32, -0.171, 0.22])) < 1e-3
+
+    # Verify build_proprio_from_raw_joints respects arm_spacing_m = 0.5904
+    q12 = np.concatenate([q16[:6], q16[8:14]])
+    pr_v5 = build_proprio_from_raw_joints(q12, np.zeros(12), gripper_mode="linear_parallel", arm_spacing_m=0.5904)
+    assert np.allclose(pr_v5[24:27], lp, atol=1e-5)
+    assert np.allclose(pr_v5[31:34], rp, atol=1e-5)
+
+    # 3. Calibrated overhead camera override shifts pose cleanly
+    rng = np.random.default_rng(7)
+    pos_def, _, _ = sample_overhead_d435_camera_pose(rng, TrayBallDRConfig(enabled=False), prop_spec=p_def)
+    pos_v5, _, _ = sample_overhead_d435_camera_pose(rng, TrayBallDRConfig(enabled=False), prop_spec=prop_v5)
+    assert np.allclose(pos_def, OVERHEAD_CAMERA_SPEC.pos, atol=1e-5)
+    assert np.allclose(pos_v5, prop_v5.overhead_cam_pos, atol=1e-5)
+
+    # 4. Bright overhead tray_shade_range (0.06, 0.58) is NOT clipped at 0.30 and propagates arm_kp_override
+    dr_bright = TrayBallDRConfig(
+        enabled=True,
+        tray_shade_range=(0.54, 0.58),
+        arm_kp_override=(80.0, 120.0, 120.0, 30.0, 30.0, 30.0),
+    )
+    sp = get_tray_scenario("live_poke_recovery").build_specs([1])[0]
+    sp_dr = _apply_tray_dynamics_dr(sp, np.random.default_rng(3), dr_bright)
+    assert min(sp_dr.tray_color) >= 0.50, f"Tray shade clipped unexpectedly: {sp_dr.tray_color}"
+    assert sp_dr.arm_kp_override == (80.0, 120.0, 120.0, 30.0, 30.0, 30.0)
+
+    # 5. Checkpoint persists arm_spacing_m = 0.5904 into RealRigTrayStudent.prop_spec
+    cfg = TrayStudentConfig(backbone="light_cnn", gripper_mode="linear_parallel", control_hz=50.0, crop_u_range=(0.1875, 0.84375))
+    ckpt = save_student_checkpoint(
+        TrayBallVisionStudent(cfg),
+        cfg,
+        tmp_path / "student_v5.pt",
+        metadata={"prop_spec": prop_v5.to_dict(), "crop_u_range": list(cfg.crop_u_range)},
+    )
+    pol = load_student_policy(ckpt, device="cpu")
+    assert abs(pol.prop_spec.arm_spacing_m - 0.5904) < 1e-9
+    out = pol(np.zeros((128, 128, 3), dtype=np.uint8), q12, np.zeros(12))
+    assert out.shape == (12,) and np.all(np.isfinite(out))

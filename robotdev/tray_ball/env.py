@@ -121,6 +121,8 @@ class TrayBallWorldSpec:
     arm_kp_scale: float = 1.0
     arm_friction_scale: float = 1.0
     wrist_kp_override: float | None = None  # optional j5/j6 kp center (e.g. 30.0 to match real-rig wrist stiffness)
+    arm_kp_override: tuple[float, ...] | None = None  # optional full 6-joint nominal kp center (e.g. (80,120,120,30,30,30))
+    arm_kd_override: tuple[float, ...] | None = None  # optional full 6-joint nominal kd center (e.g. (6,9,9,2,1.8,1.8))
     gripper_mu: float = GRIPPER_MU_NOMINAL
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -205,9 +207,9 @@ class TrayBallSteelEnv:
             wb = newton.ModelBuilder()
             wb.rigid_gap = 0.002
 
-            # Add left (+0.30) and right (-0.30) I2RT YAM arms facing +X
+            # Add left (+arm_spacing_m/2) and right (-arm_spacing_m/2) I2RT YAM arms facing +X
             # (`yam_linear_4310.xml` for linear_parallel with real gripper/tip/D405 STLs; `yam.xml` for crank)
-            for bp in (LEFT_BASE_POS, RIGHT_BASE_POS):
+            for bp in (self.prop_spec.left_base_pos, self.prop_spec.right_base_pos):
                 wb.add_mjcf(
                     str(self.mjcf_path),
                     xform=wp.transform(tuple(float(v) for v in bp), wp.quat_identity()),
@@ -224,15 +226,21 @@ class TrayBallSteelEnv:
                     dof = q_off + j
                     wb.joint_target_mode[dof] = int(newton.JointTargetMode.POSITION)
                     if j < 6:
-                        kp_nom = (
-                            float(spec.wrist_kp_override)
-                            if (spec.wrist_kp_override is not None and j >= 4)
-                            else float(ARM_KP_NOMINAL[j])
-                        )
+                        if spec.arm_kp_override is not None and len(spec.arm_kp_override) == 6:
+                            kp_nom = float(spec.arm_kp_override[j])
+                        elif spec.wrist_kp_override is not None and j >= 4:
+                            kp_nom = float(spec.wrist_kp_override)
+                        else:
+                            kp_nom = float(ARM_KP_NOMINAL[j])
                         wb.joint_target_ke[dof] = float(kp_nom * spec.arm_kp_scale)
+                        kd_nom = (
+                            float(spec.arm_kd_override[j])
+                            if (spec.arm_kd_override is not None and len(spec.arm_kd_override) == 6)
+                            else float(ARM_KD_NOMINAL[j])
+                        )
                         # Blend nominal velocity damping with measured joint friction
                         wb.joint_target_kd[dof] = float(
-                            ARM_KD_NOMINAL[j] + 0.5 * ARM_FRICTION_NOMINAL[j] * spec.arm_friction_scale
+                            kd_nom + 0.5 * ARM_FRICTION_NOMINAL[j] * spec.arm_friction_scale
                         )
                     else:
                         wb.joint_target_ke[dof] = 800.0
@@ -632,8 +640,8 @@ class TrayBallSteelEnv:
                     "base_pos": base_pos.copy(),
                 }
 
-            left_arm = _arm_obs(0, LEFT_BASE_POS)
-            right_arm = _arm_obs(1, RIGHT_BASE_POS)
+            left_arm = _arm_obs(0, self.prop_spec.left_base_pos)
+            right_arm = _arm_obs(1, self.prop_spec.right_base_pos)
             tearing_drift = abs(float(np.linalg.norm(left_arm["ee_pos"] - right_arm["ee_pos"])) - self._grasp_span_m)
 
             tray_gb = b0 + self._tray_local_body[w]

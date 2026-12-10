@@ -179,12 +179,14 @@ def solve_bimanual_tray_pose_q16(
     )
     ql = np.asarray(q_init_left[:6] if q_init_left is not None else YAM_HOME_Q[:6], dtype=np.float64).copy()
     qr = np.asarray(q_init_right[:6] if q_init_right is not None else YAM_HOME_Q[:6], dtype=np.float64).copy()
+    left_base = prop.left_base_pos
+    right_base = prop.right_base_pos
     for _ in range(iters):
         ql = yam_ik_step(
             ql,
             l_pos,
             l_quat,
-            base_pos=TRAY_LEFT_BASE_POS,
+            base_pos=left_base,
             tcp_offset=tcp_off,
             pos_gain=1.0,
             rot_gain=0.9,
@@ -195,7 +197,7 @@ def solve_bimanual_tray_pose_q16(
             qr,
             r_pos,
             r_quat,
-            base_pos=TRAY_RIGHT_BASE_POS,
+            base_pos=right_base,
             tcp_offset=tcp_off,
             pos_gain=1.0,
             rot_gain=0.9,
@@ -226,6 +228,7 @@ def tray_home_q16(
             mode,
             round(prop.grasp_span_m, 5),
             round(prop.grasp_x_local, 5),
+            round(prop.arm_spacing_m, 5),
             tuple(round(float(v), 5) for v in c),
         )
         if key not in _CACHED_TRAY_HOME_Q16:
@@ -282,12 +285,14 @@ def solve_bimanual_tray_ik(
     ql = np.asarray(obs["left"]["q"][:6], dtype=np.float64).copy()
     qr = np.asarray(obs["right"]["q"][:6], dtype=np.float64).copy()
 
+    left_base = prop.left_base_pos
+    right_base = prop.right_base_pos
     for _ in range(max(1, int(ik_iters))):
         ql = yam_ik_step(
             ql,
             l_pos,
             l_quat,
-            base_pos=TRAY_LEFT_BASE_POS,
+            base_pos=left_base,
             tcp_offset=tcp_off,
             pos_gain=pos_gain,
             rot_gain=rot_gain,
@@ -298,7 +303,7 @@ def solve_bimanual_tray_ik(
             qr,
             r_pos,
             r_quat,
-            base_pos=TRAY_RIGHT_BASE_POS,
+            base_pos=right_base,
             tcp_offset=tcp_off,
             pos_gain=pos_gain,
             rot_gain=rot_gain,

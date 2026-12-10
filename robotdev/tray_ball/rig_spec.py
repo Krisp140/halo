@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,17 @@ class PropSpec:
     grasp_span_override_m: float | None = None
     grasp_x_local: float = 0.0
     tray_nominal_center: tuple[float, float, float] | None = None
+    arm_spacing_m: float = ARM_SPACING_M
+    overhead_cam_pos: tuple[float, float, float] | None = None
+    overhead_cam_quat_wxyz: tuple[float, float, float, float] | None = None
+
+    @property
+    def left_base_pos(self) -> np.ndarray:
+        return np.array([0.0, +0.5 * float(self.arm_spacing_m), 0.0], dtype=np.float64)
+
+    @property
+    def right_base_pos(self) -> np.ndarray:
+        return np.array([0.0, -0.5 * float(self.arm_spacing_m), 0.0], dtype=np.float64)
 
     @property
     def tray_half_x(self) -> float:
@@ -105,11 +116,16 @@ class PropSpec:
             "ball_mass_kg": float(self.ball_mass_kg),
             "grasp_x_local": float(self.grasp_x_local),
             "grasp_span_m": float(self.grasp_span_m),
+            "arm_spacing_m": float(self.arm_spacing_m),
         }
         if self.grasp_span_override_m is not None:
             d["grasp_span_override_m"] = float(self.grasp_span_override_m)
         if self.tray_nominal_center is not None:
             d["tray_nominal_center"] = [float(v) for v in self.tray_nominal_center]
+        if self.overhead_cam_pos is not None:
+            d["overhead_cam_pos"] = [float(v) for v in self.overhead_cam_pos]
+        if self.overhead_cam_quat_wxyz is not None:
+            d["overhead_cam_quat_wxyz"] = [float(v) for v in self.overhead_cam_quat_wxyz]
         return d
 
     def to_json(self) -> str:
@@ -127,6 +143,7 @@ class PropSpec:
             "ball_radius_m",
             "ball_mass_kg",
             "grasp_x_local",
+            "arm_spacing_m",
         )
         kwargs: dict[str, Any] = {k: float(data[k]) for k in float_fields if k in data and data[k] is not None}
         # Accept either explicit `grasp_span_override_m` or `grasp_span_m` (when it differs from default width+0.010)
@@ -140,6 +157,12 @@ class PropSpec:
         if data.get("tray_nominal_center") is not None:
             tc = data["tray_nominal_center"]
             kwargs["tray_nominal_center"] = (float(tc[0]), float(tc[1]), float(tc[2]))
+        if data.get("overhead_cam_pos") is not None:
+            cp = data["overhead_cam_pos"]
+            kwargs["overhead_cam_pos"] = (float(cp[0]), float(cp[1]), float(cp[2]))
+        if data.get("overhead_cam_quat_wxyz") is not None:
+            cq = data["overhead_cam_quat_wxyz"]
+            kwargs["overhead_cam_quat_wxyz"] = (float(cq[0]), float(cq[1]), float(cq[2]), float(cq[3]))
         return cls(**kwargs)
 
     @classmethod
@@ -239,6 +262,20 @@ OVERHEAD_CAMERA_SPEC = CalibratedCameraSpec(
     pos_dr_m=0.020,
     angle_dr_deg=5.0,
 )
+
+
+def resolve_overhead_camera_spec(prop_spec: PropSpec | None = None) -> CalibratedCameraSpec:
+    """Return calibrated overhead D435 spec, honoring optional PropSpec extrinsics overrides."""
+    prop = get_active_prop_spec(prop_spec)
+    if prop.overhead_cam_pos is None and prop.overhead_cam_quat_wxyz is None:
+        return OVERHEAD_CAMERA_SPEC
+    return replace(
+        OVERHEAD_CAMERA_SPEC,
+        pos=prop.overhead_cam_pos if prop.overhead_cam_pos is not None else OVERHEAD_CAMERA_SPEC.pos,
+        quat_wxyz=(
+            prop.overhead_cam_quat_wxyz if prop.overhead_cam_quat_wxyz is not None else OVERHEAD_CAMERA_SPEC.quat_wxyz
+        ),
+    )
 
 # Left & Right Wrist RealSense Cameras (640x480, 30 fps) — grasp_from_camera in grasp_site frame
 WRIST_LEFT_CAMERA_SPEC = CalibratedCameraSpec(
