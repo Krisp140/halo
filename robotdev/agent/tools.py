@@ -114,7 +114,7 @@ Entrypoint:
 
 def resolve_task(task_name: str) -> TaskFamilySpec | TrayScenarioSpec:
     """Resolve a task name across both the Tray-Ball hero registry and legacy manipulation registry."""
-    if task_name in TRAY_BALL_REGISTRY:
+    if task_name in TRAY_BALL_REGISTRY or task_name == "real_blue_tape_maze":
         return get_tray_scenario(task_name)
     return get_task(task_name)
 

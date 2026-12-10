@@ -447,3 +447,47 @@ def test_v5_arm_spacing_camera_override_and_bright_tray_dr(tmp_path) -> None:
     assert abs(pol.prop_spec.arm_spacing_m - 0.5904) < 1e-9
     out = pol(np.zeros((128, 128, 3), dtype=np.uint8), q12, np.zeros(12))
     assert out.shape == (12,) and np.all(np.isfinite(out))
+
+
+def test_real_blue_tape_maze_asset_and_clearance() -> None:
+    """Verify real-to-sim 14x11 blue-tape wooden maze asset has positive clearance for 42.7 mm ball & keeps Stage A untouched."""
+    from robotdev.agent.tools import resolve_task
+    from robotdev.tray_ball.real_maze import (
+        REAL_MAZE_ALL_SHAPES,
+        REAL_MAZE_BLUE_TAPES,
+        REAL_MAZE_PROP_SPEC,
+        REAL_MAZE_START_XY,
+        REAL_MAZE_WALLS,
+        REAL_MAZE_WAYPOINTS,
+    )
+
+    # Stage A registry stays strictly 18 scenarios
+    assert len(TRAY_BALL_REGISTRY) == 18
+    assert "real_blue_tape_maze" not in TRAY_BALL_REGISTRY
+
+    # Extra real-to-sim scenario resolves cleanly through both get_tray_scenario and resolve_task
+    sc = resolve_task("real_blue_tape_maze")
+    assert sc.name == "real_blue_tape_maze"
+    specs = sc.build_specs([1, 2])
+    assert len(specs) == 2
+    assert len(REAL_MAZE_WALLS) == 10
+    assert len(REAL_MAZE_BLUE_TAPES) == 2
+    assert all(w.visual_only is False for w in REAL_MAZE_WALLS)
+    assert all(t.visual_only is True for t in REAL_MAZE_BLUE_TAPES)
+    assert specs[0].obstacles == REAL_MAZE_ALL_SHAPES
+    assert abs(REAL_MAZE_PROP_SPEC.arm_spacing_m - 0.5904) < 1e-9
+
+    # Every waypoint centerline segment has strictly positive clearance for a 42.7 mm golf ball (r=21.35 mm)
+    pts = [REAL_MAZE_START_XY] + list(REAL_MAZE_WAYPOINTS)
+    for i in range(len(pts) - 1):
+        p0 = np.asarray(pts[i], dtype=np.float64)
+        p1 = np.asarray(pts[i + 1], dtype=np.float64)
+        for s in np.linspace(0.0, 1.0, 21):
+            p = (1.0 - s) * p0 + s * p1
+            for w in REAL_MAZE_WALLS:
+                cx, cy = w.local_xy
+                hx, hy, _ = w.size
+                dx = max(0.0, abs(p[0] - cx) - hx)
+                dy = max(0.0, abs(p[1] - cy) - hy)
+                clear = float(np.hypot(dx, dy)) - 0.02135
+                assert clear > 0.0, f"Wall {w.name} intrudes into segment {i} (clear={clear*1000:.2f} mm)"

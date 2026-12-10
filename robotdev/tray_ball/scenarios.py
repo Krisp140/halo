@@ -59,7 +59,7 @@ class TrayScenarioSpec:
         *,
         device: str = "cuda:0",
         hide_visuals: bool = True,
-        gripper_mode: str = "crank",
+        gripper_mode: str | None = None,
         prop_spec: PropSpec | None = None,
         show_target_marker: bool = True,
     ) -> TrayBallSteelEnv:
@@ -81,7 +81,7 @@ class TrayScenarioSpec:
         *,
         device: str = "cuda:0",
         action_hold_steps: int = 1,
-        gripper_mode: str = "crank",
+        gripper_mode: str | None = None,
         prop_spec: PropSpec | None = None,
     ) -> RolloutReport:
         env = self.build_env(seeds, device=device, hide_visuals=True, gripper_mode=gripper_mode, prop_spec=prop_spec)
@@ -1201,10 +1201,47 @@ TRAY_BALL_REGISTRY: dict[str, TrayScenarioSpec] = {
 }
 
 
+def _get_extra_real_rig_scenario(name: str) -> TrayScenarioSpec | None:
+    if name == "real_blue_tape_maze":
+        from robotdev.tray_ball.real_maze import (
+            REAL_MAZE_SAFETY_LIMITS,
+            build_real_blue_tape_maze,
+            eval_real_blue_tape_maze,
+        )
+
+        return TrayScenarioSpec(
+            name="real_blue_tape_maze",
+            pillar=2,
+            split="real_to_sim",
+            control_hz=50.0,
+            substeps=10,
+            episode_seconds=14.0,
+            latency_cap_ms=5.0,
+            safety_limits=REAL_MAZE_SAFETY_LIMITS,
+            description=(
+                "Real-to-Sim-to-Real 14x11 wooden-dowel maze: steer the 42.7 mm orange golf ball from the "
+                "bottom-left blue tape up Column 1, down Column 2, around the bottom U-turn (without dropping "
+                "off the rimless bottom edge!), slalom up past all three horizontal baffles in Column 3, and "
+                "park cleanly on the top blue tape inside the goal pocket."
+            ),
+            obs_schema_summary=(
+                "left/right YAM obs; objects['ball'] (local_pos, local_vel, on_tray), objects['tray']; "
+                "goal={start_xy, target_xy, target_radius_m, waypoints (11 ordered centerline [x, y] turns from start to goal)}"
+            ),
+            build_specs=build_real_blue_tape_maze,
+            evaluator=eval_real_blue_tape_maze,
+            reference_policy=REFERENCE_PD_BALANCER_POLICY,
+        )
+    return None
+
+
 def get_tray_scenario(name: str) -> TrayScenarioSpec:
-    if name not in TRAY_BALL_REGISTRY:
-        raise KeyError(f"Unknown tray-ball scenario {name!r}. Available: {sorted(TRAY_BALL_REGISTRY)}")
-    return TRAY_BALL_REGISTRY[name]
+    if name in TRAY_BALL_REGISTRY:
+        return TRAY_BALL_REGISTRY[name]
+    extra = _get_extra_real_rig_scenario(name)
+    if extra is not None:
+        return extra
+    raise KeyError(f"Unknown tray-ball scenario {name!r}. Available: {sorted(TRAY_BALL_REGISTRY)}")
 
 
 def list_tray_scenarios(*, split: str | None = None, pillar: int | None = None) -> list[TrayScenarioSpec]:

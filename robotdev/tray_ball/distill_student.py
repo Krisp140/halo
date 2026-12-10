@@ -903,7 +903,7 @@ def collect_teacher_episodes(
                             goal=new_goal,
                             metadata=new_meta,
                         )
-                    elif float(rng.random()) < 0.55:
+                    elif len(sp.obstacles) == 0 and float(rng.random()) < 0.55:
                         bx = float(rng.uniform(-0.075, 0.075))
                         by = float(rng.uniform(-0.095, 0.095))
                         vx = float(rng.uniform(-0.09, 0.09))

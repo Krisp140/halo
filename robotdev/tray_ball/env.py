@@ -77,13 +77,14 @@ from robotdev.tray_ball.rig_spec import (
 
 @dataclass(frozen=True)
 class TrayObstacleSpec:
-    """Rigid obstacle mounted directly onto the tray top surface (tilts rigidly with the tray)."""
+    """Rigid obstacle (or zero-collision visual decal) mounted directly onto the tray top surface."""
 
     name: str
     shape: str  # "box" | "cylinder"
     local_xy: tuple[float, float]
     size: tuple[float, float, float]  # box: (hx, hy, hz); cylinder: (radius, half_h, 0)
     color: tuple[float, float, float] = (0.78, 0.80, 0.84)
+    visual_only: bool = False  # True for painted/taped surface markers (zero collision, zero mass)
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ class TrayBallSteelEnv:
         device: str = "cuda:0",
         hide_visuals: bool = True,
         world_spacing: tuple[float, float, float] = (2.2, 2.2, 0.0),
-        gripper_mode: str = "crank",
+        gripper_mode: str | None = None,
         prop_spec: PropSpec | None = None,
         show_target_marker: bool = True,
     ) -> None:
@@ -348,15 +349,21 @@ class TrayBallSteelEnv:
                 for si_vis in range(s_idx_before, len(wb.shape_body)):
                     wb.shape_flags[si_vis] &= ~collide_flag
 
-            # Rigid obstacles mounted directly onto the tray body (tilt WITH the tray!)
+            # Rigid obstacles (and optional zero-collision visual decals like blue tape) mounted onto the tray body
             for obs_spec in spec.obstacles:
                 ox, oy = float(obs_spec.local_xy[0]), float(obs_spec.local_xy[1])
-                obs_cfg = newton.ModelBuilder.ShapeConfig(density=50.0, mu=0.35, gap=0.002)
+                if obs_spec.visual_only:
+                    if hide_visuals:
+                        continue
+                    obs_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0, gap=0.0, is_solid=False)
+                else:
+                    obs_cfg = newton.ModelBuilder.ShapeConfig(density=50.0, mu=0.35, gap=0.002)
+                s_before_obs = len(wb.shape_body)
                 if obs_spec.shape == "box":
                     hx, hy, hz = obs_spec.size
                     wb.add_shape_box(
                         tray_b,
-                        xform=wp.transform((ox, oy, TRAY_HALF_Z + hz), wp.quat_identity()),
+                        xform=wp.transform((ox, oy, self._tray_half_z + hz), wp.quat_identity()),
                         hx=hx,
                         hy=hy,
                         hz=hz,
@@ -369,7 +376,7 @@ class TrayBallSteelEnv:
                     # Cylinder in Newton is Z-aligned by default (verify: height along Z or Y? add_shape_cylinder uses Z-up in Newton 1.8!)
                     wb.add_shape_cylinder(
                         tray_b,
-                        xform=wp.transform((ox, oy, TRAY_HALF_Z + hh), wp.quat_identity()),
+                        xform=wp.transform((ox, oy, self._tray_half_z + hh), wp.quat_identity()),
                         radius=rad,
                         half_height=hh,
                         cfg=obs_cfg,
@@ -378,6 +385,9 @@ class TrayBallSteelEnv:
                     )
                 else:
                     raise ValueError(f"Unsupported tray obstacle shape {obs_spec.shape!r}")
+                if obs_spec.visual_only:
+                    for si_v in range(s_before_obs, len(wb.shape_body)):
+                        wb.shape_flags[si_v] &= ~collide_flag
 
             # Add bright orange rolling ball(s) on top of the tray
             ball_map: dict[str, int] = {}
@@ -693,9 +703,11 @@ class TrayBallSteelEnv:
                 }
 
             for obs_spec in spec.obstacles:
+                if obs_spec.visual_only:
+                    continue
                 ox, oy = float(obs_spec.local_xy[0]), float(obs_spec.local_xy[1])
                 hz = float(obs_spec.size[2] if obs_spec.shape == "box" else obs_spec.size[1])
-                w_pos = tp + tR @ np.array([ox, oy, TRAY_HALF_Z + hz], dtype=np.float64)
+                w_pos = tp + tR @ np.array([ox, oy, self._tray_half_z + hz], dtype=np.float64)
                 objects_obs[obs_spec.name] = {
                     "pos": w_pos,
                     "local_xy": np.array([ox, oy], dtype=np.float64),
