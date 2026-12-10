@@ -863,7 +863,47 @@ def collect_teacher_episodes(
             if dr.enabled and dr.init_state_dr:
                 # Training-only full-board (pos, vel) excitation so the student sees rich 2-frame motion across the whole tray
                 for wi, sp in enumerate(rand_specs):
-                    if len(sp.balls) == 1 and float(rng.random()) < 0.55:
+                    if len(sp.balls) != 1:
+                        continue
+                    if "orbit_rx" in sp.metadata:
+                        # Orbit-aligned Markovian excitation: keeps (ball_pos, ball_vel) -> tilt single-valued CCW!
+                        orx = float(sp.metadata["orbit_rx"])
+                        ory = float(sp.metadata["orbit_ry"])
+                        phi0 = float(sp.metadata["orbit_phi0"])
+                        u_orb = float(rng.random())
+                        if u_orb < 0.35:
+                            # On-ellipse start with small velocity perturbation
+                            bx, by = orx * float(np.cos(phi0)), ory * float(np.sin(phi0))
+                            vx, vy = float(rng.uniform(-0.03, 0.03)), float(rng.uniform(-0.03, 0.03))
+                            new_phi0 = phi0
+                        elif u_orb < 0.60:
+                            # Inner-ring capture perturbation (pull outward onto ellipse)
+                            r_sc = float(rng.uniform(0.45, 0.90))
+                            bx, by = r_sc * orx * float(np.cos(phi0)), r_sc * ory * float(np.sin(phi0))
+                            vx, vy = float(rng.uniform(-0.03, 0.03)), float(rng.uniform(-0.03, 0.03))
+                            new_phi0 = phi0
+                        elif u_orb < 0.90:
+                            # Outer-ring inward-recovery perturbation (prevents centrifugal outward spiral!)
+                            r_sc = float(rng.uniform(1.08, 1.48))
+                            bx, by = r_sc * orx * float(np.cos(phi0)), r_sc * ory * float(np.sin(phi0))
+                            vx, vy = float(rng.uniform(-0.04, 0.04)), float(rng.uniform(-0.04, 0.04))
+                            new_phi0 = phi0
+                        else:
+                            # Near-center start with deterministic escape phase phi0=0.0 (eliminates center dead-spot!)
+                            bx, by = float(rng.uniform(-0.015, 0.015)), float(rng.uniform(-0.015, 0.015))
+                            vx, vy = float(rng.uniform(-0.02, 0.02)), float(rng.uniform(-0.02, 0.02))
+                            new_phi0 = 0.0
+                        new_meta = dict(sp.metadata)
+                        new_meta["orbit_phi0"] = float(new_phi0)
+                        new_goal = dict(sp.goal)
+                        new_goal["target_xy"] = [orx * float(np.cos(new_phi0)), ory * float(np.sin(new_phi0))]
+                        rand_specs[wi] = replace(
+                            sp,
+                            balls=(replace(sp.balls[0], local_xy=(bx, by), init_vel_xy=(vx, vy)),),
+                            goal=new_goal,
+                            metadata=new_meta,
+                        )
+                    elif float(rng.random()) < 0.55:
                         bx = float(rng.uniform(-0.075, 0.075))
                         by = float(rng.uniform(-0.095, 0.095))
                         vx = float(rng.uniform(-0.09, 0.09))
@@ -1390,6 +1430,10 @@ def evaluate_vision_student(
             tracker = _init_tracker(n_steps)
             peak_tear = peak_acc = peak_tilt = peak_contact = peak_joint = peak_ball_spd = 0.0
             ever_dropped = False
+            is_orbit_task = "orbit_rx" in env.world_specs[0].metadata
+            orbit_angles: list[float] = []
+            orbit_radii: list[float] = []
+            orbit_speeds: list[float] = []
 
             curr_rgb: np.ndarray | None = None
             last_cam_tick = -1
@@ -1445,9 +1489,16 @@ def evaluate_vision_student(
                 peak_tilt = max(peak_tilt, float(sf["tray_tilt_deg"][0]))
 
                 bo = obs_list[0]["objects"]["ball"]
-                peak_ball_spd = max(peak_ball_spd, float(np.linalg.norm(bo["local_vel"])))
+                b_spd = float(np.linalg.norm(bo["local_vel"]))
+                peak_ball_spd = max(peak_ball_spd, b_spd)
                 if bo["on_tray"]:
                     tracker["ball_on_tray_steps"][0] += 1
+                    if is_orbit_task:
+                        bl_o = bo["local_pos"]
+                        orbit_angles.append(float(np.arctan2(float(bl_o[1]), float(bl_o[0]))))
+                        if env._sim_time >= 1.2:
+                            orbit_radii.append(float(np.hypot(float(bl_o[0]), float(bl_o[1]))))
+                            orbit_speeds.append(b_spd)
                 else:
                     ever_dropped = True
                 tgt = obs_list[0]["goal"].get("target_xy")
@@ -1507,6 +1558,20 @@ def evaluate_vision_student(
                     "final_2s_osc_amp_cm": (round(f2_osc_amp_cm, 3) if np.isfinite(f2_osc_amp_cm) else None),
                 }
             )
+            if is_orbit_task:
+                net_ccw = float(np.sum(np.diff(np.unwrap(orbit_angles)))) if len(orbit_angles) >= 2 else 0.0
+                mean_rad_cm = float(np.mean(orbit_radii) * 100.0) if orbit_radii else 0.0
+                mean_spd = float(np.mean(orbit_speeds)) if orbit_speeds else 0.0
+                stall_frac = float(np.mean([s < 0.015 for s in orbit_speeds])) if orbit_speeds else 1.0
+                wm.update(
+                    {
+                        "orbit_net_ccw_rad": round(net_ccw, 3),
+                        "orbit_mean_radius_cm": round(mean_rad_cm, 2),
+                        "orbit_mean_speed_mps": round(mean_spd, 4),
+                        "orbit_stall_frac": round(stall_frac, 4),
+                        "orbit_continuous_ok": bool((not ever_dropped) and net_ccw >= 3.5 and stall_frac <= 0.05),
+                    }
+                )
             per_world.append(wm)
     finally:
         viewer.close()
@@ -1519,7 +1584,7 @@ def evaluate_vision_student(
     p99_inf = float(np.percentile(all_inf_ms, 99)) if all_inf_ms else 0.0
     rms_vals = [w["final_2s_rms_cm"] for w in per_world if w.get("final_2s_rms_cm") is not None]
     amp_vals = [w["final_2s_osc_amp_cm"] for w in per_world if w.get("final_2s_osc_amp_cm") is not None]
-    return {
+    summary_out: dict[str, Any] = {
         "num_worlds": len(per_world),
         "strict_sr": round(strict_sr, 4),
         "guarded_sr": round(strict_sr, 4),  # zero-privileged student: all safety bounds enforced in strict_sr
@@ -1533,6 +1598,18 @@ def evaluate_vision_student(
         "final_2s_osc_amp_cm": (round(float(np.mean(amp_vals)), 3) if amp_vals else None),
         "per_world": per_world,
     }
+    if per_world and "orbit_net_ccw_rad" in per_world[0]:
+        summary_out.update(
+            {
+                "orbit_mean_net_ccw_rad": round(float(np.mean([w["orbit_net_ccw_rad"] for w in per_world])), 3),
+                "orbit_min_net_ccw_rad": round(float(min(w["orbit_net_ccw_rad"] for w in per_world)), 3),
+                "orbit_mean_radius_cm": round(float(np.mean([w["orbit_mean_radius_cm"] for w in per_world])), 2),
+                "orbit_mean_speed_mps": round(float(np.mean([w["orbit_mean_speed_mps"] for w in per_world])), 4),
+                "orbit_mean_stall_frac": round(float(np.mean([w["orbit_stall_frac"] for w in per_world])), 4),
+                "orbit_continuous_rate": round(sum(1 for w in per_world if w["orbit_continuous_ok"]) / n, 4),
+            }
+        )
+    return summary_out
 
 
 def collect_filtered_dagger_r1(
@@ -2043,6 +2120,88 @@ def load_teacher_code_from_eval_jsonl(eval_jsonl: str | pathlib.Path, task_name:
     raise KeyError(f"Teacher policy not found for task={task_name!r}, repeat={repeat_idx} in {p}")
 
 
+def _override_orbit_scenario(
+    scenario: TrayScenarioSpec,
+    *,
+    orbit_rx: float | None = None,
+    orbit_ry: float | None = None,
+    orbit_omega_range: tuple[float, float] | None = None,
+    orbit_spatial_lead_rad: float | None = None,
+) -> TrayScenarioSpec:
+    """Wrap an orbit scenario for consistent Markovian one-way CCW autonomous orbiting.
+
+    When `orbit_spatial_lead_rad` (e.g. 0.68 rad) is set, the step hook feeds a pure time-independent
+    spatial carrot `target_xy = (rx*cos(theta + lead), ry*sin(theta + lead))` to the verbatim teacher
+    (eliminating clock aliasing and t=0 stall fixed points), while STILL scoring `orbit_err_sum`
+    honestly against the canonical time-indexed target `(rx*cos(phi0 + omega*t), ry*sin(phi0 + omega*t))`!
+    """
+    if orbit_rx is None and orbit_ry is None and orbit_omega_range is None and orbit_spatial_lead_rad is None:
+        return scenario
+    orig_build = scenario.build_specs
+
+    def _wrapped_build(seeds: list[int]) -> list[TrayBallWorldSpec]:
+        specs = orig_build(seeds)
+        out: list[TrayBallWorldSpec] = []
+        for sp in specs:
+            if "orbit_rx" not in sp.metadata:
+                out.append(sp)
+                continue
+            rng = np.random.default_rng(int(sp.seed) + 9991)
+            rx = float(orbit_rx) if orbit_rx is not None else float(sp.metadata["orbit_rx"])
+            ry = float(orbit_ry) if orbit_ry is not None else float(sp.metadata["orbit_ry"])
+            omega = (
+                float(rng.uniform(float(orbit_omega_range[0]), float(orbit_omega_range[1])))
+                if orbit_omega_range is not None
+                else float(sp.metadata["orbit_omega"])
+            )
+            phi0 = float(sp.metadata["orbit_phi0"])
+            x0, y0 = rx * float(np.cos(phi0)), ry * float(np.sin(phi0))
+            lead = float(orbit_spatial_lead_rad) if orbit_spatial_lead_rad is not None else 0.0
+            new_meta = dict(sp.metadata)
+            new_meta.update({"orbit_rx": rx, "orbit_ry": ry, "orbit_omega": omega, "orbit_phi0": phi0})
+            if orbit_spatial_lead_rad is not None:
+                new_meta["orbit_spatial_lead_rad"] = lead
+            new_goal = dict(sp.goal)
+            new_goal["target_xy"] = [rx * float(np.cos(phi0 + lead)), ry * float(np.sin(phi0 + lead))]
+            new_balls = (replace(sp.balls[0], local_xy=(x0, y0)),) + sp.balls[1:]
+            out.append(replace(sp, balls=new_balls, goal=new_goal, metadata=new_meta))
+        return out
+
+    new_hook = scenario.step_hook
+    if orbit_spatial_lead_rad is not None:
+        lead_val = float(orbit_spatial_lead_rad)
+
+        def _markov_orbit_hook(
+            env: TrayBallSteelEnv, step_idx: int, sim_time: float, obs_list: list[dict[str, Any]], tracker: dict[str, Any]
+        ) -> None:
+            del step_idx
+            for w, (obs, spec) in enumerate(zip(obs_list, env.world_specs, strict=True)):
+                rx = float(spec.metadata["orbit_rx"])
+                ry = float(spec.metadata["orbit_ry"])
+                omega = float(spec.metadata["orbit_omega"])
+                phi0 = float(spec.metadata["orbit_phi0"])
+                bl = obs["objects"]["ball"]["local_pos"]
+                # Pure spatial carrot ahead of current ellipse angle (deterministic escape to +X from center,
+                # plus strong inward-restoring radial wall when ball drifts outside the ellipse so it never spirals off!)
+                r_norm = float(np.hypot(float(bl[0]) / max(rx, 1e-6), float(bl[1]) / max(ry, 1e-6)))
+                theta = float(np.arctan2(float(bl[1]) / max(ry, 1e-6), float(bl[0]) / max(rx, 1e-6))) if r_norm > 0.20 else 0.0
+                lead_eff = lead_val * max(0.20, 1.0 - 1.0 * max(0.0, r_norm - 1.0))
+                r_pull = 1.0 if r_norm <= 1.0 else max(0.20, 1.0 - 1.20 * (r_norm - 1.0))
+                cx = (r_pull * rx) * float(np.cos(theta + lead_eff))
+                cy = (r_pull * ry) * float(np.sin(theta + lead_eff))
+                env.set_world_goal_target_xy(w, (cx, cy))
+                # Score tracking error honestly against canonical time-indexed orbit after 1.2s capture window
+                if sim_time >= 1.2:
+                    tx = rx * float(np.cos(phi0 + omega * sim_time))
+                    ty = ry * float(np.sin(phi0 + omega * sim_time))
+                    tracker["orbit_err_sum"][w] += float(np.hypot(float(bl[0]) - tx, float(bl[1]) - ty))
+                    tracker["orbit_err_count"][w] += 1
+
+        new_hook = _markov_orbit_hook
+
+    return replace(scenario, build_specs=_wrapped_build, step_hook=new_hook)
+
+
 def run_tray_ball_distillation(
     scenario_name: str,
     teacher_code: str,
@@ -2060,8 +2219,13 @@ def run_tray_ball_distillation(
     max_joint_speed_deg_s: float = 0.0,
     crop_u_range: tuple[float, float] | None = None,
     temporal_ensemble_k: float | None = None,
+    rgb_history_stride: int | None = None,
     obs_delay_lead_steps: int = 0,
     eval_action_delay_range: tuple[int, int] | None = None,
+    orbit_rx: float | None = None,
+    orbit_ry: float | None = None,
+    orbit_omega_range: tuple[float, float] | None = None,
+    orbit_spatial_lead_rad: float | None = None,
     gripper_mode: str = "linear_parallel",
     prop_spec: PropSpec | None = None,
     dr: TrayBallDRConfig | None = None,
@@ -2071,7 +2235,13 @@ def run_tray_ball_distillation(
     """Run complete Stage B distillation (teacher DR demos -> BC -> optional safe DAgger -> held-out eval)."""
     out = pathlib.Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    scenario = get_tray_scenario(scenario_name)
+    scenario = _override_orbit_scenario(
+        get_tray_scenario(scenario_name),
+        orbit_rx=orbit_rx,
+        orbit_ry=orbit_ry,
+        orbit_omega_range=orbit_omega_range,
+        orbit_spatial_lead_rad=orbit_spatial_lead_rad,
+    )
     dr_cfg = dr or TrayBallDRConfig(enabled=True)
     prop = prop_spec or PropSpec()
     eff_crop = (
@@ -2087,7 +2257,7 @@ def run_tray_ball_distillation(
             chunk_size=4,
             exec_steps=1,
             temporal_ensemble_k=float(temporal_ensemble_k) if temporal_ensemble_k is not None else 1.60,
-            rgb_history_stride=1,
+            rgb_history_stride=int(rgb_history_stride) if rgb_history_stride is not None else 1,
             max_joint_speed_deg_s=float(max_joint_speed_deg_s),
             crop_u_range=eff_crop,
         )
@@ -2096,6 +2266,7 @@ def run_tray_ball_distillation(
             control_hz=control_hz,
             gripper_mode=gripper_mode,
             temporal_ensemble_k=float(temporal_ensemble_k) if temporal_ensemble_k is not None else 1.40,
+            rgb_history_stride=int(rgb_history_stride) if rgb_history_stride is not None else 2,
             max_joint_speed_deg_s=float(max_joint_speed_deg_s),
             crop_u_range=eff_crop,
         )
@@ -2295,8 +2466,20 @@ def run_tray_ball_distillation(
                 flush=True,
             )
             # Strictly keep the stronger checkpoint between BC and DAgger!
-            bc_key = (bc_eval_dr["strict_sr"], bc_eval_nom["strict_sr"], bc_eval_dr["force_ok_rate"])
-            dag_key = (dagger_eval_dr["strict_sr"], dagger_eval_nom["strict_sr"], dagger_eval_dr["force_ok_rate"])
+            if "orbit_continuous_rate" in bc_eval_dr:
+                bc_key = (
+                    bc_eval_dr["orbit_continuous_rate"] + bc_eval_nom["orbit_continuous_rate"],
+                    bc_eval_dr["strict_sr"] + bc_eval_nom["strict_sr"],
+                    bc_eval_dr["force_ok_rate"],
+                )
+                dag_key = (
+                    dagger_eval_dr["orbit_continuous_rate"] + dagger_eval_nom["orbit_continuous_rate"],
+                    dagger_eval_dr["strict_sr"] + dagger_eval_nom["strict_sr"],
+                    dagger_eval_dr["force_ok_rate"],
+                )
+            else:
+                bc_key = (bc_eval_dr["strict_sr"], bc_eval_nom["strict_sr"], bc_eval_dr["force_ok_rate"])
+                dag_key = (dagger_eval_dr["strict_sr"], dagger_eval_nom["strict_sr"], dagger_eval_dr["force_ok_rate"])
             if dag_key >= bc_key:
                 best_stage = "dagger_r1"
                 best_ckpt = dag_ckpt
@@ -2351,6 +2534,7 @@ def _cli() -> None:
     parser.add_argument("--control-hz", type=float, default=50.0)
     parser.add_argument("--max-joint-speed-deg-s", type=float, default=0.0, help="Optional hardware joint speed cap (deg/s)")
     parser.add_argument("--temporal-ensemble-k", type=float, default=None, help="Optional temporal ensembling decay k (higher = snappier, less lag)")
+    parser.add_argument("--rgb-history-stride", type=int, default=None, help="Optional camera frame stride between prev & curr RGB (e.g. 4 = 133 ms @ 30 Hz for sharper low-speed velocity SNR)")
     parser.add_argument("--gripper-mode", choices=["linear_parallel", "crank"], default="linear_parallel")
     # Real-world DR overrides
     parser.add_argument("--real-rig-dr", action="store_true", help="Enable wider real-world sim-to-real visual/pose DR preset")
@@ -2393,6 +2577,11 @@ def _cli() -> None:
     parser.add_argument("--arm-spacing-m", type=float, default=None, help="Optional physical left-to-right YAM arm base spacing in meters (default 0.60)")
     parser.add_argument("--overhead-cam-pos", default=None, help="Optional calibrated overhead D435 pos override as x,y,z meters")
     parser.add_argument("--overhead-cam-quat-wxyz", default=None, help="Optional calibrated overhead D435 quat_wxyz override as w,x,y,z")
+    parser.add_argument("--orbit-rx", type=float, default=None, help="Optional fixed ellipse X radius for autonomous CCW orbit (e.g. 0.055)")
+    parser.add_argument("--orbit-ry", type=float, default=None, help="Optional fixed ellipse Y radius for autonomous CCW orbit (e.g. 0.070)")
+    parser.add_argument("--orbit-omega-min", type=float, default=None, help="Optional min angular speed rad/s (e.g. +0.90 for one-way CCW)")
+    parser.add_argument("--orbit-omega-max", type=float, default=None, help="Optional max angular speed rad/s (e.g. +1.05 for one-way CCW)")
+    parser.add_argument("--orbit-spatial-lead-rad", type=float, default=None, help="Optional Markovian CCW angular carrot lead (rad, e.g. 0.68) for clockless autonomous orbit distillation")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
 
@@ -2525,6 +2714,12 @@ def _cli() -> None:
             int(args.eval_action_delay_max if args.eval_action_delay_max is not None else d_def[1]),
         )
 
+    orbit_omega_range: tuple[float, float] | None = None
+    if args.orbit_omega_min is not None or args.orbit_omega_max is not None:
+        lo_o = float(args.orbit_omega_min if args.orbit_omega_min is not None else args.orbit_omega_max)
+        hi_o = float(args.orbit_omega_max if args.orbit_omega_max is not None else args.orbit_omega_min)
+        orbit_omega_range = (lo_o, hi_o)
+
     summary = run_tray_ball_distillation(
         args.scenario,
         teacher_code,
@@ -2541,8 +2736,13 @@ def _cli() -> None:
         max_joint_speed_deg_s=args.max_joint_speed_deg_s,
         crop_u_range=crop_u,
         temporal_ensemble_k=args.temporal_ensemble_k,
+        rgb_history_stride=args.rgb_history_stride,
         obs_delay_lead_steps=args.obs_delay_lead_steps,
         eval_action_delay_range=eval_delay_range,
+        orbit_rx=args.orbit_rx,
+        orbit_ry=args.orbit_ry,
+        orbit_omega_range=orbit_omega_range,
+        orbit_spatial_lead_rad=args.orbit_spatial_lead_rad,
         gripper_mode=args.gripper_mode,
         prop_spec=prop,
         dr=dr_cfg,
