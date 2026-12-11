@@ -18,6 +18,14 @@
   const titles = ['Maze repair', 'Double push', 'Timing failure', 'Base attempt'];
   const wins = worlds => worlds.filter(world => world.passed).length + '/' + worlds.length;
   const turnNumber = index => String(index + 1).padStart(2, '0');
+  const playButton = $('#play-episode');
+  const progress = $('#episode-progress');
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  const speeds = [1, 1.5, 2, 0.5];
+  let speed = 0;
+  let visible = false;
+  let requested = false;
+  let timer;
   let current;
   let position;
 
@@ -33,16 +41,22 @@
     panel.append(group);
   }
 
-  function worlds(rows, latency, label) {
-    panel.append(node('h4', label + ' · ' + wins(rows) + ' passed'));
+  function worldGrid(rows) {
     const grid = node('div', undefined, 'worlds');
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       const item = node('div', undefined, row.passed ? 'pass' : 'fail');
-      item.append(node('span', 'Seed ' + row.seed), node('strong', row.passed ? 'Pass' : 'Fail'));
+      item.style.setProperty('--index', index);
+      const seed = node('span');
+      seed.append(node('span', 'Seed ', 'seed-label'), String(row.seed));
+      item.append(seed, node('strong', row.passed ? 'Pass' : 'Fail'));
       if (row.xy_err_m != null) item.append(node('small', (row.xy_err_m * 1000).toFixed(1) + ' mm error'));
       grid.append(item);
     }
-    panel.append(grid);
+    return grid;
+  }
+
+  function worlds(rows, latency, label) {
+    panel.append(node('h4', label + ' · ' + wins(rows) + ' passed'), worldGrid(rows));
     summary([
       ['Step latency', latency.mean_ms + ' ms mean · ' + latency.max_ms + ' ms peak'],
       ['Latency check', latency.passed ? 'Passed' : latency.violations + ' calls over ' + latency.cap_ms + ' ms'],
@@ -72,10 +86,76 @@
     return pre;
   }
 
-  function showCall({ call, result, diff }) {
+  function showGuide() {
+    const guide = guideStep(current, position);
+    const content = node('div', undefined, 'guide');
+    const copy = node('div');
+    copy.append(node('h4', guide.title), node('p', guide.detail));
+    content.append(copy);
+    if (guide.task) {
+      content.classList.add('task-guide');
+      const { control_hz, latency_cap_ms } = guide.task;
+      copy.append(node('span', control_hz + ' Hz controller · ' + latency_cap_ms + ' ms per step', 'guide-label'));
+      const diagram = node('div', undefined, 'diagram');
+      diagram.append(taskDiagram(guide.task), node('small', 'Task layout · Planned route'));
+      content.append(diagram);
+    } else if (guide.lines) {
+      const excerpt = node('div', undefined, 'excerpt');
+      excerpt.append(node('div', 'policy.py · Draft ' + guide.attempt, 'guide-label'));
+      const start = Math.max(0, guide.focus - 1);
+      const lines = guide.lines.slice(start, guide.focus + 2);
+      const indent = Math.min(...lines.filter(line => line.trim()).map(line => line.search(/\S/)));
+      lines.forEach((line, i) => {
+        const row = node('div', undefined, i + start === guide.focus ? 'focus-line' : '');
+        row.style.setProperty('--index', i);
+        row.append(node('span', String(i + start + 1)), node('code', line.slice(indent)));
+        excerpt.append(row);
+      });
+      content.append(excerpt);
+    } else if (guide.rows) {
+      content.append(worldGrid(guide.rows));
+    } else if (current.calls[position]) {
+      const flow = node('div', undefined, 'handoff');
+      const report = JSON.parse(current.calls[position - 1].result);
+      flow.append(node('span', wins(report.per_world_metrics) + ' development'), node('span', '→'),
+        node('span', current.worlds.length + ' hidden worlds'));
+      content.append(flow);
+    } else {
+      content.append(worldGrid(current.worlds));
+    }
+    panel.append(content);
+  }
+
+  function showCall(step) {
+    const modes = [['Guide', showGuide]];
+    if (step) {
+      addToolModes(step, modes);
+    } else {
+      modes.push(['Full grade', grade]);
+    }
+    const options = node('div', undefined, 'modes');
+    options.setAttribute('role', 'group');
+    options.setAttribute('aria-label', 'Turn details');
+    function select(button, show) {
+      for (const item of options.children) item.ariaPressed = String(item === button);
+      panel.replaceChildren(options);
+      show();
+      panel.scrollTop = 0;
+    }
+    for (const [name, show] of modes) {
+      const button = node('button', name);
+      button.onclick = () => {
+        pause();
+        select(button, show);
+      };
+      options.append(button);
+    }
+    select(options.firstChild, showGuide);
+  }
+
+  function addToolModes({ call, result, diff }, modes) {
     const args = JSON.parse(call.function.arguments);
     const response = JSON.parse(result);
-    const modes = [];
     const tool = call.function.name;
     if (diff) modes.push(['Changes', () => panel.append(changes(diff))]);
     if (tool === 'write_policy') {
@@ -103,20 +183,6 @@
     }
     modes.push(['Raw call', () => panel.append(codeBlock(JSON.stringify(call, null, 2)))]);
     modes.push(['Response', () => panel.append(codeBlock(result))]);
-    const options = node('div', undefined, 'modes');
-    options.setAttribute('role', 'group');
-    options.setAttribute('aria-label', 'Turn details');
-    for (const [name, show] of modes) {
-      const button = node('button', name);
-      button.onclick = () => {
-        for (const item of options.children) item.ariaPressed = String(item === button);
-        panel.replaceChildren(options);
-        show();
-        panel.scrollTop = 0;
-      };
-      options.append(button);
-    }
-    options.firstChild.click();
   }
 
   function centerTurn() {
@@ -127,7 +193,26 @@
     }
   }
 
-  function showStep(index) {
+  function syncPlayback() {
+    const ended = position === current.calls.length;
+    const running = !ended && requested && visible && !document.hidden;
+    playButton.querySelector('use').setAttribute('href', ended ? '#restart' : running ? '#pause' : '#play');
+    playButton.querySelector('span').textContent = ended ? 'Replay' : running ? 'Pause' : 'Play';
+    panel.classList.toggle('running', running);
+    if (ended) return;
+    timer.playbackRate = speeds[speed];
+    if (running) timer.play();
+    else timer.pause();
+  }
+
+  function pause() {
+    requested = false;
+    syncPlayback();
+  }
+
+  function showStep(index, manual = false) {
+    if (manual) requested = false;
+    timer?.cancel();
     position = index;
     const step = current.calls[index];
     $('#prev-turn').disabled = index === 0;
@@ -135,12 +220,24 @@
     $('#turn-title').textContent = step ? turnNumber(index) + ' / ' + turnNumber(current.calls.length - 1)
       + ' · ' + step.call.function.name : 'Final grade';
     const buttons = $('#turns').querySelectorAll('button');
-    buttons.forEach((b, i) => b.setAttribute('aria-current', String(i === index)));
+    buttons.forEach((b, i) => {
+      b.setAttribute('aria-current', String(i === index));
+      b.classList.toggle('completed', i < index);
+      progress.children[i].classList.toggle('complete', i < index || !step);
+    });
     centerTurn();
-    panel.replaceChildren();
-    if (step) showCall(step);
-    else grade();
-    panel.scrollTop = 0;
+    showCall(step);
+    if (step) {
+      const durations = { inspect_task: 5500, write_policy: 7000, run_rollouts: 5500, submit: 4500 };
+      timer = progress.children[index].firstChild.animate(
+        [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }],
+        { duration: durations[step.call.function.name], fill: 'forwards' },
+      );
+      timer.onfinish = event => {
+        if (event.target === timer && requested) showStep(index + 1);
+      };
+    }
+    syncPlayback();
   }
 
   function openEpisode(index) {
@@ -154,13 +251,17 @@
     ].map(label => node('span', label)));
     const turns = $('#turns');
     turns.replaceChildren();
+    progress.replaceChildren();
     const addTurn = (i, label, badge) => {
       const li = node('li');
       const button = node('button');
       button.append(node('span', i === calls.length ? '=' : turnNumber(i)), node('b', label), node('small', badge));
-      button.onclick = () => showStep(i);
+      button.onclick = () => showStep(i, true);
       li.append(button);
       turns.append(li);
+      const segment = node('span');
+      segment.append(node('i'));
+      progress.append(segment);
     };
     calls.forEach(({ call, result }, i) => {
       const response = JSON.parse(result);
@@ -169,12 +270,26 @@
       addTurn(i, call.function.name, status);
     });
     addTurn(calls.length, automatic ? 'Auto-grade' : 'Final grade', wins(current.worlds));
-    const revision = calls.findIndex(s => s.diff);
-    showStep(index === 0 && revision >= 0 ? revision : 0);
+    requested = !motion.matches;
+    showStep(0);
   }
 
-  $('#prev-turn').onclick = () => showStep(position - 1);
-  $('#next-turn').onclick = () => showStep(position + 1);
+  $('#prev-turn').onclick = () => showStep(position - 1, true);
+  $('#next-turn').onclick = () => showStep(position + 1, true);
+  playButton.onclick = () => {
+    if (requested && visible && position < current.calls.length) return pause();
+    if (!visible) $('.turn-panel').scrollIntoView({ block: 'center' });
+    requested = true;
+    if (position === current.calls.length) showStep(0);
+    else if (!panel.querySelector('.guide')) showStep(position);
+    else syncPlayback();
+  };
+  $('#episode-speed').onclick = event => {
+    speed = (speed + 1) % speeds.length;
+    event.currentTarget.textContent = speeds[speed] + '×';
+    event.currentTarget.setAttribute('aria-label', 'Replay speed, ' + speeds[speed] + ' times');
+    syncPlayback();
+  };
   transcripts.forEach((episode, index) => {
     const tab = node('button', titles[index]);
     tab.append(node('small', wins(episode.worlds) + ' hidden'));
@@ -183,4 +298,10 @@
   });
   openEpisode(0);
   new ResizeObserver(centerTurn).observe($('#turns'));
+  new IntersectionObserver(([entry]) => {
+    visible = entry.intersectionRatio >= 0.5;
+    syncPlayback();
+  }, { threshold: 0.5 }).observe($('.turn-panel'));
+  document.addEventListener('visibilitychange', syncPlayback);
+  motion.addEventListener('change', pause);
 })();

@@ -14,6 +14,7 @@
   <script defer src="evidence.js"></script>
   <script defer src="report.js"></script>
   <script defer src="media/transcripts.js"></script>
+  <script defer src="guide.js"></script>
   <script defer src="viewer.js"></script>
 </head>
 <body>
@@ -21,6 +22,7 @@
   <symbol id="diagonal" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
   <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
   <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+  <symbol id="restart" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1.5 7" stroke-width="2.5"/></symbol>
   <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8Z" fill="currentColor"/></symbol>
   <symbol id="muted" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m-5 0 5-5"/></symbol>
   <symbol id="audible" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6m3-9q6 6 0 12"/></symbol>
@@ -245,8 +247,8 @@ target = all_targets[idx]</code></pre>
       </div>
       <section id="viewer" aria-labelledby="viewer-title">
         <div class="eyebrow numbered">Episode viewer</div>
-        <h3 id="viewer-title">Inside a controller repair</h3>
-        <p class="subcopy">Follow four recorded episodes. Each turn preserves the original tool call and response. The final grade uses eight hidden worlds.</p>
+        <h3 id="viewer-title">Follow the agent, turn by turn</h3>
+        <p class="subcopy">Watch the replay or pick a turn to pause and inspect the original code, tool call and response.</p>
         <div class="episode-tabs" role="group" aria-label="Recorded episode"></div>
         <div class="console">
           <div id="episode-meta"></div>
@@ -255,8 +257,14 @@ target = all_targets[idx]</code></pre>
             <div class="turn-panel">
               <div class="turn-nav">
                 <span id="turn-title" aria-live="polite"></span>
-                <div><button id="prev-turn" aria-label="Previous turn">←</button><button id="next-turn" aria-label="Next turn">→</button></div>
+                <div>
+                  <button id="prev-turn" aria-label="Previous turn">←</button>
+                  <button id="play-episode"><svg aria-hidden="true"><use href="#play"/></svg><span>Play</span></button>
+                  <button id="next-turn" aria-label="Next turn">→</button>
+                  <button id="episode-speed" aria-label="Replay speed, 1 times">1×</button>
+                </div>
               </div>
+              <div id="episode-progress" aria-hidden="true"></div>
               <div id="turn-content" tabindex="0" role="region" aria-label="Selected turn"></div>
             </div>
           </div>

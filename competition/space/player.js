@@ -18,6 +18,8 @@
     orbit: 'Counterclockwise orbit · Ball exits at the end',
   };
   const rates = [1, 1.5, 2, 0.5];
+  const players = new Map();
+  let active = null;
   let clip = 'wide';
   let lastPoint = -1;
 
@@ -33,6 +35,39 @@
     simBadge.hidden = !wide || (frame >= 139 && frame < 204);
     if (!wide && trace.ariaPressed === 'true') drawTrace();
   }
+
+  // Only the most visible player runs. A visitor's pause survives scrolling away and back.
+  function followViewport() {
+    let next = null;
+    let priority = -Infinity;
+    for (const media of players.keys()) {
+      const box = media.getBoundingClientRect();
+      const visible = Math.min(innerHeight, box.bottom) - Math.max(0, box.top);
+      if (!box.height || visible < Math.min(box.height, innerHeight) * 0.45) continue;
+      const score = visible / box.height - Math.abs(box.top + box.height / 2 - innerHeight / 2) / innerHeight;
+      if (score > priority) {
+        next = media;
+        priority = score;
+      }
+    }
+    if (document.hidden) next = null;
+    if (next === active) return;
+    active?.pause();
+    active = next;
+    if (!next || motion.matches || players.get(next).pausedByUser) return;
+    next.muted = true;
+    players.get(next).play();
+  }
+
+  const observer = new IntersectionObserver(followViewport, {
+    threshold: [0, 0.25, 0.45, 0.6, 0.75, 0.9, 1],
+  });
+  document.addEventListener('visibilitychange', followViewport);
+  motion.addEventListener('change', () => {
+    active?.pause();
+    active = null;
+    followViewport();
+  });
 
   function drawTrace() {
     const path = clips[clip].path;
@@ -115,9 +150,15 @@
       if (frameBox === player) byId('missing').hidden = false;
       else duration.textContent = 'Unavailable';
     }
+    const state = { play, pausedByUser: false };
+    players.set(video, state);
     video.controls = false;
+    video.loop = true;
+    observer.observe(video);
     video.addEventListener('error', unavailable);
     video.addEventListener('play', () => {
+      if (video.paused) return;
+      active = video;
       for (const other of document.querySelectorAll('video')) {
         if (other !== video && !other.paused) other.pause();
       }
@@ -130,7 +171,11 @@
     video.addEventListener('pause', playback);
     video.addEventListener('seeked', paint);
     video.addEventListener('click', () => toggle.click());
-    toggle.onclick = () => video.paused ? play() : video.pause();
+    toggle.onclick = () => {
+      state.pausedByUser = !video.paused;
+      if (state.pausedByUser) video.pause();
+      else play();
+    };
     scrub.oninput = () => {
       video.currentTime = Number(scrub.value);
       paint();
@@ -182,8 +227,9 @@
   video.addEventListener('loadeddata', () => byId('missing').hidden = true);
   tabs.forEach(tab => tab.onclick = () => select(tab.dataset.clip));
   function select(name) {
-    const shouldPlay = !video.paused;
     if (name !== clip) {
+      const shouldPlay = !video.paused || (!motion.matches && active === video);
+      players.get(video).pausedByUser = false;
       clip = name;
       if (video.src.startsWith('blob:')) URL.revokeObjectURL(video.src);
       video.src = 'media/' + clip + '.mp4';
@@ -227,5 +273,5 @@
     tabs.forEach(tab => tab.disabled = tab.dataset.clip !== 'wide');
   }
   select(clip);
-  if (!motion.matches) play();
+  followViewport();
 })();

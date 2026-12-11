@@ -517,3 +517,93 @@ footer svg{transform:rotate(180deg)}
   .text-table code{font-size:12px}
   .text-table td[data-heading]:before{content:attr(data-heading);display:block;color:var(--muted);font:11px/1.6 var(--mono);text-transform:uppercase}
 }
+
+/* Guided episode playback */
+#viewer .subcopy{margin-bottom:20px}
+#play-episode{display:flex;align-items:center;justify-content:center;gap:7px;width:94px;font:500 13px Inter,sans-serif;color:#170f08;background:var(--accent);border-color:transparent}
+#play-episode:hover{background:#ffa66a}
+#play-episode svg{width:14px;height:14px}
+#episode-speed{width:52px;font:13px var(--mono)}
+.turn-panel{min-width:0}
+#episode-progress{display:flex;gap:5px;padding:0 21px}
+#episode-progress span{flex:1;height:3px;background:#36373b;border-radius:4px;overflow:hidden}
+#episode-progress i{display:block;width:100%;height:100%;transform-origin:left;transform:scaleX(0);background:var(--accent)}
+#episode-progress .complete i{transform:scaleX(1)}
+#turns .completed span{color:var(--accent)}
+.turn-nav{border:0}
+#turn-content{height:430px;overscroll-behavior:auto}
+#turn-content .guide{padding:28px 0 0;display:grid;gap:22px}
+#turn-content .guide h4{font-size:clamp(21px,1.9vw,29px);color:var(--white);font-weight:530;letter-spacing:-.04em;line-height:1.18;margin:0 0 12px}
+.guide p{font-size:16px;line-height:1.6;max-width:58ch;text-wrap:pretty}
+.guide .worlds{margin-top:0}
+.guide-label,.diagram small{font:12px/1.4 var(--mono);letter-spacing:0;color:var(--muted)}
+.guide-label{display:block;margin-top:18px}
+.task-guide{grid-template-columns:1.05fr 1fr;align-items:center;min-height:315px}
+.diagram{display:grid;justify-items:center;gap:12px}
+.diagram svg{width:100%;max-width:305px;height:auto;border:1px solid #3d4147;border-radius:9px;background-color:#191b1e;background-image:radial-gradient(#383a40 1px,transparent 1px);background-size:14px 14px;stroke:none}
+.diagram polyline{stroke-dasharray:1;stroke-linejoin:round}
+.excerpt{min-width:0;background:var(--bg);padding:10px 0;border-radius:9px;border:1px solid var(--line)}
+.excerpt .guide-label{margin:0 0 7px;padding:1px 16px 9px;border-bottom:1px solid var(--line)}
+.excerpt div:not(.guide-label){display:flex;gap:14px;line-height:1.5;padding:5px 14px;border-left:2px solid transparent}
+.excerpt div span{color:var(--muted);font:12px/1.65 var(--mono);flex:none;width:3ch;text-align:right}
+.excerpt code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;tab-size:4}
+.excerpt div.focus-line{color:#ffb685;background:#2b1e18;border-left-color:var(--accent)}
+.handoff{display:flex;gap:18px;align-items:center;font:14px var(--mono);color:var(--white)}
+.handoff span:first-child{color:#8ce99a}
+.handoff span:nth-child(2){color:var(--accent);font-size:28px}
+@media(prefers-reduced-motion:no-preference){
+  #turn-content.running .guide{animation:appear .32s ease-out both}
+  #turn-content.running .diagram polyline{animation:route 2.7s ease-in-out .35s both}
+  #turn-content.running .guide .worlds>div,
+  #turn-content.running .excerpt div:not(.guide-label){animation:appear .3s ease-out calc(.35s + var(--index)*.18s) both}
+  #turn-content.running .handoff span:last-child{animation:appear .5s ease-out .5s both}
+  #turns{scroll-behavior:smooth}
+}
+@keyframes route{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes appear{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:1050px){
+  .guide p{font-size:15px}
+  .guide .worlds{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .guide .worlds div{padding:8px}
+  .guide .seed-label{display:none}
+}
+@media(max-width:680px){
+  #viewer{padding-block:26px}
+  #viewer .subcopy{margin-block:7px 14px;font-size:14px;line-height:1.5}
+  #episode-progress{padding-inline:12px;gap:3px}
+  #turn-title{font-size:11px}
+  .turn-nav{gap:4px}
+  .turn-nav div{gap:4px}
+  .turn-nav button{width:30px}
+  #play-episode{width:34px}
+  #play-episode span{position:absolute;clip-path:inset(50%);width:32px;overflow:hidden}
+  #episode-speed{font-size:11px;width:38px}
+  #turn-content{height:385px}
+  #turn-content .guide{padding:14px 0 0;gap:14px}
+  #turn-content .guide h4{font-size:20px;margin-bottom:8px}
+  .guide p{font-size:14px;line-height:1.45}
+  .task-guide{grid-template-columns:1fr;min-height:0}
+  .diagram svg{max-width:178px}
+  .diagram{gap:6px}
+  .guide-label,.diagram small{font-size:11px}
+  .guide-label{margin-top:10px}
+  .excerpt code{font-size:11px}
+  .excerpt div:not(.guide-label){gap:7px;padding:3px 8px}
+  .excerpt div span{font-size:10px}
+  .guide .worlds{gap:5px}
+  .guide .worlds div{text-align:center;padding:9px 2px}
+  .guide .worlds strong{font-size:13px}
+  .guide .worlds span{font-size:10px}
+  .guide .worlds small{display:none}
+  .guide .worlds:has(:nth-child(4):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}
+  .guide .worlds:has(:nth-child(4):last-child) small{display:block;font-size:10px}
+  .guide .worlds:has(:nth-child(4):last-child) .seed-label{display:inline}
+  .handoff{font-size:12px;gap:10px}
+}
+@media(max-width:375px){
+  #turn-content .guide h4{font-size:18px}
+  .excerpt div:not(.guide-label):not(.focus-line){display:none}
+  .excerpt div.focus-line{padding-block:9px}
+  .diagram svg{max-width:150px}
+  .modes{gap:7px}
+}

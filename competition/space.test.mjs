@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { guideStep } from './space/guide.js';
 import { trainingProgression } from './space/report.js';
 
 const source = readFileSync(new URL('space/results.js', import.meta.url), 'utf8');
@@ -101,4 +102,33 @@ test('the wide edit opens muted and the tracked maze remains a separate choice',
   assert.match(html, /id="real-badge" hidden/);
   assert.match(html, /id="sim-badge">.*Simulation/);
   assert.match(html, /id="sound" aria-label="Unmute recording"/);
+});
+
+test('the guide locates the repaired waypoint update in the recorded code', () => {
+  const write = code => ({
+    call: { function: { name: 'write_policy', arguments: JSON.stringify({ code }) } },
+    result: '{}',
+  });
+  const episode = {
+    scenario: 'unseen_l_maze', run: 'tray_ball_splitB_rft_wc',
+    calls: [write('idx = int(np.argmin(dists))'), write('if reached:\n    self.wp_idx += 1')],
+  };
+  const first = guideStep(episode, 0);
+  const repair = guideStep(episode, 1);
+  assert.equal(first.lines[first.focus], 'idx = int(np.argmin(dists))');
+  assert.equal(repair.lines[repair.focus], '    self.wp_idx += 1');
+  assert.equal(repair.attempt, 2);
+});
+
+test('the guide distinguishes a runtime failure from a missed target', () => {
+  const report = {
+    per_world_metrics: [{ passed: false, xy_err_m: 0.224 }],
+    failure_traces: [{ reasons: ['RUNTIME_ERROR: step() raised ValueError'] }],
+  };
+  const turn = { call: { function: { name: 'run_rollouts' } }, result: JSON.stringify(report) };
+  const episode = { calls: [turn] };
+  assert.match(guideStep(episode, 0).detail, /shape error/);
+  report.failure_traces = [];
+  turn.result = JSON.stringify(report);
+  assert.match(guideStep(episode, 0).detail, /224 mm/);
 });
