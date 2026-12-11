@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { guideStep } from './space/guide.js';
+import { balancePose } from './space/mark.js';
 import { trainingProgression } from './space/report.js';
 
 const source = readFileSync(new URL('space/results.js', import.meta.url), 'utf8');
@@ -62,6 +63,18 @@ test('public results contain only scores and run labels', () => {
 const evidenceSource = readFileSync(new URL('space/evidence.js', import.meta.url), 'utf8');
 const evidence = JSON.parse(evidenceSource.slice(evidenceSource.indexOf('{'), evidenceSource.lastIndexOf('}') + 1));
 const html = readFileSync(new URL('space/index.html', import.meta.url), 'utf8');
+
+test('the logo counter-tilts, overshoots and settles after a nudge from either side', () => {
+  for (const direction of [-1, 1]) {
+    const catchPose = balancePose(0.25, 0, direction);
+    const returnPose = balancePose(0.8, 0, direction);
+    assert.ok(catchPose.ball * direction > 5);
+    assert.ok(catchPose.tilt * direction < 0);
+    assert.ok(returnPose.ball * direction < 0);
+    assert.ok(Math.abs(returnPose.ball) < Math.abs(catchPose.ball));
+    assert.ok(Math.abs(balancePose(3.5, 0, direction).ball) < 0.25);
+  }
+});
 
 test('work per episode distinguishes the supervised and guarded checkpoints', () => {
   assert.deepEqual(evidence.usage.map(u => u.mean_tokens), [161349, 49158, 64572, 43822]);

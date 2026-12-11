@@ -8,6 +8,7 @@
   <title>Robot-Dev · Nemotron for robot control</title>
   <link rel="icon" href="mark.svg">
   <link rel="stylesheet" href="style.css">
+  <script defer src="mark.js"></script>
   <script defer src="media/tracks.js"></script>
   <script defer src="player.js"></script>
   <script defer src="results.js"></script>
@@ -34,7 +35,20 @@
 <a class="skip" href="#results">Skip to results</a>
 <header id="top">
   <div class="wrap bar">
-    <a href="#top" class="brand"><img src="mark.svg" width="34" height="34" alt="">Robot-Dev</a>
+    <a href="#top" class="brand">
+      <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+        <g transform="translate(18 20.5)">
+          <g id="grip">
+            <path id="arms" d="M-6 -15.5 L-15 -6.5v8l9 9 M6 -15.5l9 9v8l-9 9"/>
+            <g id="tray" transform="rotate(-12)">
+              <path d="M-7.16 0H7.16"/>
+              <circle id="ball" cx=".55" cy="-7.25" r="4.8" fill="#ff813c" stroke="none"/>
+            </g>
+          </g>
+        </g>
+      </svg>
+      Robot-Dev
+    </a>
     <nav aria-label="Main">
       <a href="#demos">Demos</a><a href="#results">Results</a><a href="#method">Method</a><a href="#viewer">Episodes</a><a href="#reproduce">Reproduce</a>
     </nav>

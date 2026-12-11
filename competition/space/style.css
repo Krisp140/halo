@@ -30,6 +30,7 @@ header{border-bottom:1px solid var(--line)}
 .bar,.brand,nav,.author,.actions,.primary,.secondary,.eyebrow,.section-head,.settings,.seg,.tabs,.tabs button,.controls,.controls button,.inset,.inset>*,.notes,.text-action,summary,footer .wrap,footer a{display:flex;align-items:center}
 .bar{height:77px;justify-content:space-between}
 .brand{gap:10px;font-size:21px;font-weight:660;letter-spacing:-.05em}
+.brand svg{width:36px;height:36px;overflow:visible;stroke:#fafafa;stroke-width:3.3}
 nav{gap:clamp(24px,3.2vw,54px);font-size:14px;color:var(--body);font-weight:480}
 nav a:hover,.author:hover,.text-action:hover,footer a:hover{color:white}
 .author{gap:9px;color:var(--body);font-size:14px;font-weight:510}
@@ -257,7 +258,7 @@ footer svg{transform:rotate(180deg)}
 @media(max-width:680px){
   .bar{height:auto;flex-wrap:wrap;gap:14px;padding:15px 0 12px}
   .brand{font-size:19px;gap:7px}
-  .brand img{width:28px;height:28px}
+  .brand svg{width:30px;height:30px}
   .author,nav{font-size:13px}
   nav{order:3;width:100%;justify-content:space-between}
   footer .wrap{flex-wrap:wrap;gap:16px 10px}
