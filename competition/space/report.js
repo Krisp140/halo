@@ -1,8 +1,25 @@
 'use strict';
 
-(() => {
+function trainingProgression(scores, total) {
+  const stages = [
+    { name: 'Base Nemotron' },
+    { name: 'Frozen-Mamba SFT', parent: 0 },
+    { name: 'Unguarded RFT', parent: 1 },
+    { name: 'Guarded RFT + WC', parent: 1 },
+  ];
+  const highest = Math.max(...scores);
+  return stages.map(({ name, parent }, i) => {
+    const change = parent === undefined ? null : scores[i] - scores[parent];
+    const points = change === null ? '' : (100 * change / total).toLocaleString('en-US', {
+      minimumFractionDigits: 1, maximumFractionDigits: 1, signDisplay: 'exceptZero',
+    }) + ' pp';
+    const reference = parent === undefined ? '' : parent === 0 ? 'base' : 'SFT';
+    return { name, change, points, reference, best: scores[i] === highest };
+  });
+}
+
+function initReport() {
   const $ = selector => document.querySelector(selector);
-  const names = ['Base Nemotron', 'SFT', 'RFT unguarded', 'RFT + WC'];
   const metrics = {
     guarded: ['Guarded pass@1', 'Success after physics, timing and integrity checks.'],
     strict: ['Strict pass@1', 'Success after physics and timing checks, before the integrity audit.'],
@@ -37,6 +54,28 @@
   }) + '%';
   let metric = 'guarded';
 
+  function renderProgression(scores, total) {
+    const stages = trainingProgression(scores, total);
+    const [, sft, unguarded, guarded] = stages;
+    const passes = n => Math.abs(n) + (Math.abs(n) === 1 ? ' pass' : ' passes');
+    const compare = n => n === 0 ? 'kept the same score' : (n < 0 ? 'lost ' : 'added ') + passes(n);
+    $('#metric-name').textContent = metrics[metric][0] + ' · Training progression';
+    $('#headline').textContent = 'SFT ' + compare(sft.change);
+    $('#explanation').textContent = 'Both rejection fine-tuning (RFT) runs started from the same supervised checkpoint. '
+      + 'Unguarded RFT ' + compare(unguarded.change) + '. Guarded RFT with White Circle (WC) '
+      + compare(guarded.change) + '.';
+    $('#checkpoints').innerHTML = stages.map(({ name, change, points, reference, best }, i) => {
+      const delta = change === null ? '' :
+        '<span class="delta" data-direction="' + Math.sign(change) + '">' + points +
+        ' vs ' + reference + '</span>';
+      const rank = best ? '<span class="winner" title="Highest score of these four checkpoints">#1</span>' : '';
+      return '<div class="checkpoint' + (best ? ' leading' : '') + '">' +
+        '<div class="stage-name">' + name + rank + '</div>' +
+        '<div class="score"><strong>' + percent(scores[i], total) + '</strong>' +
+        '<span class="count">' + scores[i] + '/' + total + '</span></div>' + delta + '</div>';
+    }).join('');
+  }
+
   function render() {
     const data = results[split.value];
     const tasks = Object.keys(data[0].tasks);
@@ -46,17 +85,7 @@
     const total = tasks.length * size;
     const scores = data.map(model => sum(tasks.map(key => count(model.tasks[key]))));
     buttons.forEach(button => button.ariaPressed = String(button.dataset.metric === metric));
-    $('#metric-name').textContent = metrics[metric][0] + ' · Base vs. RFT + WC';
-    $('#base').textContent = percent(scores[0], total);
-    $('#after').textContent = percent(scores[3], total);
-    $('#explanation').textContent = '+' + ((scores[3] - scores[0]) * 100 / total).toFixed(1)
-      + ' percentage points over the base model after supervised and rejection fine-tuning with White Circle checks.';
-    $('#bars').innerHTML = scores.map((value, i) =>
-      '<div role="listitem" class="bar-row"><span>' + names[i] + '</span>' +
-      '<div class="track"><i style="width:' + (100 * value / total) + '%"></i></div>' +
-      '<span class="count">' + value + '/' + total + '</span>' +
-      '<strong>' + percent(value, total) + '</strong></div>'
-    ).join('');
+    renderProgression(scores, total);
     const tag = split.value === 'unseen' ? 'unseen tasks' : 'training tasks';
     $('#sample').textContent = tasks.length + ' ' + tag + (best ? ' × 1 selection' : ' × 3 attempts') +
       ' × 8 hidden worlds per checkpoint';
@@ -126,4 +155,7 @@
     render();
   });
   render();
-})();
+}
+
+if (typeof module !== 'undefined') module.exports = { trainingProgression };
+else initReport();

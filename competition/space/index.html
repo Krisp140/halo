@@ -103,23 +103,24 @@
           </select></label>
         </div>
       </div>
-      <div class="comparison">
-        <div id="finding" aria-live="polite" aria-atomic="true">
+      <div class="comparison" aria-live="polite" aria-atomic="true">
+        <div id="finding">
           <div class="metric-name" id="metric-name"></div>
-          <div class="numbers"><span id="base"></span><svg viewBox="0 0 42 32" aria-label="to"><path d="M1 16h39M27 3l13 13-13 13"/></svg><span id="after"></span></div>
+          <h3 id="headline"></h3>
           <p id="explanation"></p>
-        </div>
-        <div>
-          <div id="bars" role="list" aria-label="Success by checkpoint"></div>
           <p class="legend" id="sample"></p>
         </div>
+        <figure class="progression" aria-label="Training progression">
+          <div id="checkpoints"></div>
+          <figcaption>Changes use percentage points (pp). #1 marks the highest score among these four checkpoints.</figcaption>
+        </figure>
       </div>
       <details id="tasks" class="fold">
         <summary>Results by task <span id="task-count"></span></summary>
         <div class="table-scroll">
           <table id="breakdown">
             <caption id="table-label"></caption>
-            <thead><tr><th scope="col">Task</th><th scope="col">Base</th><th scope="col">SFT</th><th scope="col">RFT</th><th scope="col">RFT + WC</th></tr></thead>
+            <thead><tr><th scope="col">Task</th><th scope="col">Base</th><th scope="col">SFT</th><th scope="col" aria-label="Unguarded RFT"><span>Unguarded </span>RFT</th><th scope="col" aria-label="Guarded RFT with White Circle"><span>Guarded </span>RFT + WC</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -203,7 +204,7 @@ target = all_targets[idx]</code></pre>
           <div>
             <h3>Rejection fine-tuning</h3>
             <p>Adding 96 episodes from the supervised model brought the pool to 210. Of the 162 candidates that met the geometric success and timing thresholds, 160 passed strict physics checks. White Circle rejected no additional candidates.</p>
-            <p>Both RFT variants used 353 rows. The unguarded run favored geometric success even with violations. RFT + WC required physics and integrity checks. A separate development comparison favored epoch 2 for unguarded RFT and epoch 1 for RFT + WC.</p>
+            <p>Both RFT runs started from the same Frozen-Mamba SFT checkpoint and used 353 rows each. The unguarded run favored geometric success even with violations. Guarded RFT required physics and White Circle checks. A separate development comparison favored epoch 2 for unguarded RFT and epoch 1 for guarded RFT.</p>
           </div>
         </div>
       </details>

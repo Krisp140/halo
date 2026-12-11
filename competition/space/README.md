@@ -19,9 +19,10 @@ Nemotron 3.5 Lightning learned to write and repair Python controllers for two ro
 A smaller vision policy learned from simulated rollouts. The Space pairs selected hardware
 recordings with the simulation benchmark and an example of a controller repair.
 
-On six unseen Tray-Ball tasks, the base model passed 32 of 144 simulated worlds after
-integrity checks. The checkpoint trained on filtered rollouts passed 120. The results
-explorer includes both training variants, the supervised checkpoint and the base model.
+On six unseen Tray-Ball tasks, Frozen-Mamba supervised fine-tuning raised guarded
+success from 32 to 117 of 144 simulated worlds. Two rejection fine-tuning runs
+started from that same checkpoint. Unguarded training fell to 88 passes, while
+the run with physics and White Circle checks reached 120.
 
 Team lead: @Krisp140
 

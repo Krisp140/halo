@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { trainingProgression } from './space/report.js';
 
 const source = readFileSync(new URL('space/results.js', import.meta.url), 'utf8');
 const results = JSON.parse(source.slice(source.indexOf('{'), source.lastIndexOf('}') + 1));
@@ -33,6 +34,24 @@ test('the successful L-maze repair is distinct from the development pick', () =>
   const maze = results.unseen[3].tasks.unseen_l_maze;
   assert.deepEqual(maze.guarded, [0, 0, 8]);
   assert.equal(maze.selected, 0);
+});
+
+test('both RFT branches use the shared SFT checkpoint and unrounded counts', () => {
+  const nodes = trainingProgression(expected.unseen.guarded, 144);
+  assert.deepEqual(nodes.map(n => n.reference), ['', 'base', 'SFT', 'SFT']);
+  assert.deepEqual(nodes.map(n => n.change), [null, 85, -29, 3]);
+  assert.deepEqual(nodes.map(n => n.points), ['', '+59.0 pp', '-20.1 pp', '+2.1 pp']);
+  assert.equal(trainingProgression(expected.familiar.guarded, 288)[2].points, '-7.3 pp');
+});
+
+test('the top checkpoint follows the active metric and task split', () => {
+  for (const [split, leaders] of [['unseen', [3, 1, 1]], ['familiar', [1, 1, 3]]]) {
+    const counts = expected[split];
+    for (const [i, metric] of ['guarded', 'strict', 'selected'].entries()) {
+      const nodes = trainingProgression(counts[metric], counts.n * (metric === 'selected' ? 8 : 24));
+      assert.deepEqual(nodes.filter(n => n.best), [nodes[leaders[i]]]);
+    }
+  }
 });
 
 test('public results contain only scores and run labels', () => {
