@@ -100,7 +100,7 @@ test('preliminary manipulation trials stay separate from three-repeat results', 
 
 test('every recording identifies its physical or simulated source', () => {
   const films = html.match(/<figure\b[\s\S]*?<\/figure>/g).filter(f => f.includes('<video'));
-  assert.equal(films.length, 9);
+  assert.equal(films.length, 8);
   for (const film of films) {
     if (!film.includes('id="balance-video"')) assert.ok(film.includes('class="badge"'));
     assert.ok(film.includes(/id="(rig|balance-video)"/.test(film) ? 'Real robot' : 'Simulation'));
@@ -109,9 +109,12 @@ test('every recording identifies its physical or simulated source', () => {
 });
 
 test('the repair video leads directly to the interactive episode', () => {
-  const comparison = html.slice(html.indexOf('<figure id="debug_attempt1_vs_attempt2"'), html.indexOf('<section id="viewer"'));
+  const comparison = html.slice(html.indexOf('<section class="block" id="method"'), html.indexOf('<section id="viewer"'));
+  assert.equal(comparison.match(/<video /g).length, 1);
+  assert.match(comparison, /<figure id="debug_attempt1_vs_attempt2">/);
+  assert.match(comparison, /src="media\/debug_attempt1_vs_attempt2\.mp4"/);
   assert.match(comparison, /href="#viewer"/);
-  assert.doesNotMatch(comparison, /<pre|class="terminal"/);
+  assert.doesNotMatch(comparison, /<pre|class="terminal"|class="tabs"|rate_2hz/);
 });
 
 test('one player groups the three student recordings with the maze selected', () => {

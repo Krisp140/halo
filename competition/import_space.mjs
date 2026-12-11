@@ -118,7 +118,7 @@ for (const [name, dataset, dir] of [['evidence', evidence, space], ['transcripts
 }
 
 for (const clip of [
-  'hero_base_vs_trained', 'rate_2hz_vs_100hz_edge_save', 'debug_attempt1_vs_attempt2',
+  'hero_base_vs_trained', 'debug_attempt1_vs_attempt2',
   'reel_heldout_grid', 'student_double_poke_teacher_vs_student', 'student_center_drop_base_vs_rft_wc',
 ]) {
   for (const ext of ['mp4', 'jpg']) {
