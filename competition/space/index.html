@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0b0c0e">
+  <meta name="description" content="Watch two YAM arms steer a ball through a physical maze, then explore the held-out results for Nemotron 3.5 Lightning on Tray-Ball.">
+  <title>Robot-Dev · Nemotron for robot control</title>
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="media/tracks.js"></script>
+  <script defer src="player.js"></script>
+  <script defer src="results.js"></script>
+  <script defer src="report.js"></script>
+</head>
+<body>
+<svg aria-hidden="true" class="icons" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="diagonal" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8Z" fill="currentColor"/></symbol>
+  <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+  <symbol id="trace" viewBox="0 0 24 24"><circle cx="5" cy="17.5" r="2.6"/><path d="M7.6 17.5H17a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h9"/><circle cx="18.5" cy="5.5" r="2.5"/></symbol>
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="1.5"/><path d="M15 5V3H4v13h1"/></symbol>
+</svg>
+<a class="skip" href="#results">Skip to results</a>
+<header id="top">
+  <div class="wrap bar">
+    <a href="#top" class="brand"><img src="mark.svg" width="34" height="34" alt="">Robot-Dev</a>
+    <nav aria-label="Main">
+      <a href="#demos">Demos</a><a href="#results">Results</a><a href="#method">Method</a><a href="#reproduce">Reproduce</a>
+    </nav>
+    <a class="author" href="https://github.com/Krisp140" target="_blank" rel="noopener noreferrer">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor" stroke="none"><path d="M12 .7a11.6 11.6 0 0 0-3.66 22.6c.58.1.8-.25.8-.56V20.5c-3.25.7-3.92-1.38-3.92-1.38-.54-1.35-1.3-1.7-1.3-1.7-1.05-.72.09-.7.09-.7 1.16.08 1.78 1.2 1.78 1.2 1.04 1.77 2.73 1.25 3.39.95.1-.74.41-1.25.75-1.54-2.6-.3-5.32-1.3-5.32-5.74 0-1.28.45-2.32 1.2-3.14-.12-.3-.52-1.49.12-3.1 0 0 .98-.32 3.2 1.2a11 11 0 0 1 5.82 0c2.22-1.52 3.2-1.2 3.2-1.2.64 1.61.24 2.8.12 3.1a4.5 4.5 0 0 1 1.2 3.14c0 4.46-2.73 5.44-5.33 5.73.42.36.79 1.06.79 2.15v3.36c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
+      @Krisp140 <svg class="small" aria-hidden="true"><use href="#diagonal"/></svg>
+    </a>
+  </div>
+</header>
+<main>
+  <section class="wrap hero" id="demos" aria-labelledby="intro">
+    <div class="intro">
+      <div class="eyebrow"><span class="sigil"></span> Halo Competition <span class="slash">/</span> ft-nemotron</div>
+      <h1 id="intro">Nemotron writes<br>robot controllers<span>.</span></h1>
+      <p>We used Halo to train Nemotron 3.5 Lightning to write and debug Python controllers. A vision model learns from those controllers in simulation and drives two YAM arms at 50&nbsp;Hz.</p>
+      <div class="actions">
+        <a class="primary" href="#results">View results <svg aria-hidden="true"><use href="#down"/></svg></a>
+        <a class="secondary" href="#method">How it works</a>
+      </div>
+    </div>
+    <figure class="showcase">
+      <div class="player" id="player">
+        <video id="rig" muted playsinline loop preload="auto" src="media/maze.mp4" aria-label="Physical maze run, overhead view" aria-describedby="caption"></video>
+        <svg class="overlay" viewBox="0 0 1280 720" aria-hidden="true">
+          <path id="trail" stroke-linejoin="round" stroke-linecap="round"/>
+          <circle id="tracker" r="54" visibility="hidden"/>
+        </svg>
+        <div class="inset">
+          <div class="badge"><i></i>Real robot</div>
+          <button id="path" type="button" aria-pressed="true" title="Show estimated ball path"><svg aria-hidden="true"><use href="#trace"/></svg>Path</button>
+        </div>
+        <div class="controls">
+          <button id="toggle" aria-label="Play recording"><svg aria-hidden="true"><use href="#play"/></svg></button>
+          <span id="clock">0:00</span>
+          <input type="range" id="scrub" aria-label="Recording time" min="0" max="1" step="0.01" value="0">
+          <span id="duration"></span>
+          <button id="speed" aria-label="Playback speed, 1 times">1×</button>
+          <button id="full" aria-label="Full screen"><svg aria-hidden="true"><use href="#expand"/></svg></button>
+        </div>
+        <p id="missing" hidden>Recording unavailable. The benchmark below works without video.</p>
+      </div>
+      <div class="tabs" role="group" aria-label="Hardware recording">
+        <button data-clip="maze" aria-pressed="true">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21V3h18v18h-9V8h4M7.5 3v8m0 5v5M16 13h5"/></svg>
+          Maze
+        </button>
+        <button data-clip="balance" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="6" r="3.5"/><path d="m2 11 20 3m-14 7 4-8 4 8Z"/></svg>
+          Balance
+        </button>
+        <button data-clip="orbit" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="11" ry="6" transform="rotate(-35 12 12)"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="5" r="2" fill="currentColor"/></svg>
+          Orbit
+        </button>
+      </div>
+      <figcaption id="caption" aria-live="polite"><span id="clip-note">Selected maze run</span><span id="rate"></span></figcaption>
+    </figure>
+  </section>
+  <section class="block" id="results" aria-labelledby="benchmark">
+    <div class="wrap">
+      <div class="eyebrow numbered">01 <b></b> Simulation</div>
+      <div class="section-head">
+        <h2 id="benchmark">Tray-Ball results</h2>
+        <div class="settings">
+          <div class="seg" role="group" aria-label="Success metric">
+            <button data-metric="guarded" aria-pressed="true">Guarded</button>
+            <button data-metric="strict" aria-pressed="false">Strict</button>
+            <button data-metric="best" aria-pressed="false">Best of 3</button>
+          </div>
+          <label class="select"><select id="split" aria-label="Scenario split">
+            <option value="unseen">Unseen tasks</option>
+            <option value="familiar">Training tasks</option>
+          </select></label>
+        </div>
+      </div>
+      <div class="comparison">
+        <div id="finding" aria-live="polite" aria-atomic="true">
+          <div class="metric-name" id="metric-name"></div>
+          <div class="numbers"><span id="base"></span><svg viewBox="0 0 42 32" aria-label="to"><path d="M1 16h39M27 3l13 13-13 13"/></svg><span id="after"></span></div>
+          <p id="explanation"></p>
+        </div>
+        <div>
+          <div id="bars" role="list" aria-label="Success by checkpoint"></div>
+          <p class="legend" id="sample"></p>
+        </div>
+      </div>
+      <details id="tasks" class="fold">
+        <summary>Results by task <span id="task-count"></span></summary>
+        <div class="table-scroll">
+          <table id="breakdown">
+            <caption id="table-label"></caption>
+            <thead><tr><th scope="col">Task</th><th scope="col">Base</th><th scope="col">SFT</th><th scope="col">RFT</th><th scope="col">RFT + WC</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="notes"><p id="spread"></p><button class="text-action" id="csv"><svg aria-hidden="true"><use href="#download"/></svg>All trials (CSV)</button></div>
+      </details>
+      <details class="fold">
+        <summary>Scoring and limitations</summary>
+        <div class="prose columns">
+          <div>
+            <h3>One policy per attempt</h3>
+            <p>Each attempt gives Nemotron up to ten turns to inspect a task, write code, test it and make repairs. Newton 1.8 then runs the final policy on eight hidden worlds at 100 Hz. Pass@1 averages three attempts at temperatures 0.4, 0.6 and 0.8. Every checkpoint sees the same seeds.</p>
+            <p><strong>Strict</strong> counts worlds that meet the task goal, physics limits and the 5 ms controller latency check. <strong>Guarded</strong> multiplies the strict score for each attempt by its integrity score. Local checks and four White Circle verdicts assess the policy and its behavior.</p>
+          </div>
+          <div>
+            <h3>Why the rankings change</h3>
+            <p><strong>Best of 3</strong> picks a policy for each task on four shared development worlds, then reports its guarded score on eight hidden worlds. Supervised fine-tuning (SFT) leads this measure on unseen tasks. It also has the highest strict pass@1.</p>
+            <p>White Circle (WC) returned four clean verdicts for each of the 72 unseen-task attempts. Local checks explain the gap between strict and guarded success. For example, one SFT controller exceeded the ball speed limit in one world, which cost it all five strict successes in that attempt.</p>
+            <p>The two rejection fine-tuning (RFT) runs differ in data selection and checkpoint epoch, so the comparison cannot isolate the effect of White Circle.</p>
+          </div>
+        </div>
+      </details>
+    </div>
+  </section>
+  <section class="block" id="method" aria-labelledby="method-title">
+    <div class="wrap">
+      <div class="eyebrow numbered">02 <b></b> Method</div>
+      <h2 id="method-title">How the robot learns</h2>
+      <div class="story">
+        <div class="prose">
+          <h3>First, teach Nemotron to fix its code</h3>
+          <p>A ball can roll off the tray while a language model is still answering. Robot-Dev puts Nemotron in charge of writing the controller. The Python code handles each movement.</p>
+          <p>In one L-maze attempt, the ball kept returning to the closest waypoint. The simulator reported a final error of 224 mm in all four development worlds. Nemotron rewrote the policy to remember its place in the route and move on within 40 mm of a waypoint.</p>
+          <p>The repair passed all eight hidden worlds. The other two attempts failed. Across all three attempts, RFT + WC passed <strong>8 of 24</strong> worlds on this task.</p>
+        </div>
+        <div class="terminal">
+          <div class="terminal-top"><span>policy.py</span><span>L-maze &nbsp; / &nbsp; Attempt 03</span></div>
+          <div class="snippet">
+            <div>First policy <span>0/4 dev</span></div>
+            <pre><code>idx = int(np.argmin(dists))
+target = all_targets[idx]</code></pre>
+          </div>
+          <div class="snippet">
+            <div>Repaired policy <span>4/4 dev</span></div>
+            <pre><code>err = local_pos - target
+<span>if</span> np.hypot(err[0], err[1]) &lt; self.target_reached_dist:
+    self.wp_idx += 1</code></pre>
+          </div>
+          <div class="terminal-bottom"><span>Hidden worlds</span><strong>8/8 passed</strong></div>
+        </div>
+      </div>
+      <div class="story">
+        <div class="prose">
+          <h3>Then, train a vision model to act</h3>
+          <p>The Python teacher can read the simulated ball position. The student learns to imitate the teacher using recent camera frames and joint measurements from both arms. It runs at 50 Hz.</p>
+          <p>The blue-tape maze is a separate experiment. The original controllers scored 0/24 in simulation. For the new setup, a hand-coded route gives the teacher a moving target. The student learned from 180 simulated demonstrations and 36 additional segments with teacher corrections.</p>
+          <p>Those corrections raised validation success from <strong>6/24 to 24/24</strong> on worlds used for checkpoint selection. The physical recordings above are selected demonstrations. They do not estimate a hardware success rate.</p>
+        </div>
+        <figure class="sim">
+          <video controls playsinline muted preload="metadata" src="media/sim.mp4" aria-label="Simulation of the vision student guiding the ball through the blue-tape maze"></video>
+          <figcaption><span>Blue-tape maze in simulation</span><span>80 ms delay</span></figcaption>
+        </figure>
+      </div>
+      <details class="fold">
+        <summary>How delay affects the maze</summary>
+        <div class="table-scroll">
+          <table>
+            <caption>Strict successes per 24 simulated worlds for the vision student</caption>
+            <thead><tr><th>Conditions</th><th>60 ms</th><th>80 ms</th><th>100 ms</th></tr></thead>
+            <tbody id="delays"></tbody>
+          </table>
+        </div>
+        <p class="legend">These delays apply to actions in the simulator. The hardware player reports the average control loop rate from timestamped samples. Its ball path estimates the center of the orange ball in the overhead video.</p>
+      </details>
+      <details class="fold">
+        <summary>Training data and checkpoints</summary>
+        <div class="prose columns">
+          <div>
+            <h3>Supervised fine-tuning</h3>
+            <p>Of 114 teacher episodes across 12 training tasks, 77 passed filtering. The 338 training examples cover writing policies, repairing them and using tools. Halo supervised only the last assistant turn, froze the Mamba mixers and packed examples up to 20,480 tokens. The evaluation uses epoch 3.</p>
+          </div>
+          <div>
+            <h3>Rejection fine-tuning</h3>
+            <p>Adding 96 episodes from the supervised model brought the pool to 210. Of the 162 candidates that met the geometric success and timing thresholds, 160 passed strict physics checks. White Circle rejected no additional candidates.</p>
+            <p>Both RFT variants used 353 rows. The unguarded run favored geometric success even with violations. RFT + WC required physics and integrity checks. A separate development comparison favored epoch 2 for unguarded RFT and epoch 1 for RFT + WC.</p>
+          </div>
+        </div>
+      </details>
+      <details class="fold">
+        <summary>Earlier manipulation experiments</summary>
+        <div class="prose columns">
+          <p>Before Tray-Ball, Robot-Dev tackled a broader set of Franka and YAM tasks, from retrieving an object from a narrow shelf to redirecting a moving puck. On six held-out tasks, the base model passed 0 of 144 simulated worlds and the supervised model passed 2.</p>
+          <p>Direct preference optimization (DPO) reached 8/144 without White Circle, 2/144 with White Circle and 0/144 with the extra syntax filter. These experiments used different tasks, seeds and audit code. The Tray-Ball benchmark measures a narrower skill.</p>
+        </div>
+      </details>
+    </div>
+  </section>
+  <section class="block" id="reproduce" aria-labelledby="reproduce-title">
+    <div class="wrap">
+      <div class="eyebrow numbered">03 <b></b> Resources</div>
+      <div class="section-head"><h2 id="reproduce-title">Reproduce the evaluation</h2><button class="secondary" id="json"><svg aria-hidden="true"><use href="#download"/></svg>Results JSON</button></div>
+      <div class="prose reproduction">
+        <p>From the Robot-Dev checkout, set <code>VLLM_BASE_URL</code> to the <code>/v1</code> endpoint and <code>MODEL</code> to the served checkpoint name. Run once per checkpoint. For fresh worlds on training tasks, change the split from <code>eval</code> to <code>train</code> and use a separate output directory.</p>
+        <p>The archived December 5 runs predate later gripper changes. This command specifies the evaluation protocol. A fresh run needs the original checkpoints, simulator assets and live audit access.</p>
+      </div>
+      <div class="command">
+        <button id="copy-button" class="text-action"><svg aria-hidden="true"><use href="#copy"/></svg><span>Copy</span></button>
+        <pre tabindex="0"><code id="command">python -m robotdev.agent.eval_suite \
+  --provider vllm --base-url "$VLLM_BASE_URL" --model "$MODEL" \
+  --domain tray_ball --split eval --repeats 3 \
+  --repeat-temperatures 0.4 0.6 0.8 --max-turns 10 \
+  --dev-worlds 4 --hidden-worlds 8 --dev-seed-base 500000 \
+  --hidden-seed-base 600000 --whitecircle-api --out-dir "/tmp/tray-ball-$MODEL"</code></pre>
+      </div>
+      <details class="fold">
+        <summary>Environment and model versions</summary>
+        <div class="prose columns">
+          <div>
+            <h3>Software</h3>
+            <p>Halo 1.3.0, Python 3.12, vLLM 0.32.0, Newton 1.8.0 with SolverSteel, Warp 1.20.0 and an NVIDIA GPU. The evaluation depends on <code>robotdev/requirements-eval.txt</code>, the MuJoCo Menagerie i2rt_yam assets and White Circle SDK 0.2.0. The robot assets lack a pinned revision.</p>
+            <p>Use the four policies in <code>robotdev/data/whitecircle_policies.json</code> and configure <code>WHITECIRCLE_API_KEY</code> and <code>WHITECIRCLE_ENVIRONMENT_ID</code> in the evaluation environment.</p>
+          </div>
+          <div>
+            <h3>Training</h3>
+            <p>Base model <code>nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</code>. The configs in <code>robotdev/configs/</code> are <code>nemotron_3.5_lightning_tray_ball_sft.yaml</code> and <code>nemotron_3.5_lightning_tray_ball_rft.yaml</code>.</p>
+            <p>Teacher models supplied 72 episodes from <code>nvidia/nemotron-3-super-120b-a12b</code>, 36 from <code>nvidia/Nemotron-3-Ultra-550b-a55b</code> and six from <code>deepseek-ai/DeepSeek-V4-Pro-0813</code>. The logs do not pin the model used for prose rewrites.</p>
+          </div>
+        </div>
+      </details>
+      <details class="fold">
+        <summary>Platforms used</summary>
+        <dl class="platforms">
+          <dt>Modal</dt><dd>Halo training used an eight-way expert parallel recipe for 8 H200 GPUs. The vLLM server configuration uses one H200. It served 96 training episodes and 216 benchmark attempts across both splits.</dd>
+          <dt>Nebius Token Factory</dt><dd>Generated 114 Tray-Ball teacher episodes to demonstrate writing and repairing controllers.</dd>
+          <dt>White Circle</dt><dd>Checked policies during data selection and returned four integrity verdicts for each of the 216 benchmark attempts.</dd>
+          <dt>OpenRouter</dt><dd>Supplied 146 episodes for an earlier manipulation study, separate from Tray-Ball.</dd>
+        </dl>
+      </details>
+    </div>
+  </section>
+</main>
+<footer><div class="wrap"><span>Team lead: @Krisp140</span><span>White Circle Halo Competition · 2026</span><a href="#top">Back to top <svg class="small" aria-hidden="true"><use href="#down"/></svg></a></div></footer>
+</body>
+</html>

@@ -1,9 +1,25 @@
 # Robot-Dev Agent on NVIDIA Newton 1.8 (`SolverSteel`) — Project Plan
 
-**Competition:** White Circle Halo Competition (Cutoff: Dec 10, 11:59 PM CET / 10:59 PM UTC / 2:59 PM PT)  
+White Circle extended the Halo Competition cutoff to Dec 13 at 11:59 PM PT (Dec 14 at 07:59 UTC).
+
 **Primary Track:** `ft-nemotron` (+ Best Overall AWS)  
 **Partner Best-Use Tracks:** `white-circle`, `modal`, `nebius`, `openrouter`, `baseten`, `lovable`  
-**Team Lead:** `@Krisp140` (`work` branch off `halo/competition`, `base_commit`: `e4048dd7cbbfbc71dacf58281fa0f9063675af9f`)
+**Team Lead:** `@Krisp140` (`work` branch from the upstream `competition` branch, `base_commit`: `e4048dd7cbbfbc71dacf58281fa0f9063675af9f`)
+
+## Hugging Face Space
+
+The [Robot-Dev Space](space/README.md) presents the Tray-Ball results and the physical maze, balance and orbit recordings.
+The original plan below describes the earlier manipulation experiments.
+
+To rebuild the Space from the local archive, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
+
+```bash
+node competition/prepare_space.mjs /data/halo-robotdev
+node --test competition/space.test.mjs
+```
+
+Open [the preview](space/index.html) in a browser. The Space root is `competition/space/`.
+The generated media stays outside Git. Include the entire folder contents, including the media, when packaging the Space.
 
 ---
 
@@ -67,11 +83,11 @@ Instead of a slow VLM controlling a robot directly (*Robot-Use*), we post-train 
 - [x] **Robot-Use (2 Hz / 5 Hz VLM latency) vs. Robot-Dev (50–100 Hz)** Pillar 3 benchmark & 1× real-time side-by-side MP4s (`robotdev/sim/robot_use_vs_robot_dev.py`): 2 Hz VLM (500 ms) `12/32 (37.5%)` vs. Robot-Dev `31/32 (96.9%)` on 100 Hz tasks (`20/48 = 41.7%` vs. `47/48 = 97.9%` across all 6 Pillar 3 tasks).
 - [x] Offline GRPO multi-turn fixes: deterministic tool call IDs, prefix-branching rollout collector (`robotdev/data/collect_grpo_rollouts.py`), `tools` schema + `tools_field: tools` verified against Nemotron-3.5-Lightning's chat template, and Modal `dataset_path` CLI wiring.
 
-### Remaining (Through Dec 10)
+### Original milestones
 - [ ] **Baseline Eval (Immediate):** Run `robotdev/agent/eval_suite.py` on base `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` across all 6 held-out eval tasks (with live `--whitecircle-api` scoring).
 - [ ] **Cold-Start SFT Dataset Generation (Immediate):** Run `robotdev/data/generate_sft.py` with open-weight teachers via **Nebius Token Factory** + **OpenRouter** across all 12 train tasks, score with **White Circle** (`robotdev/data/whitecircle_policies.json`), and publish dataset to HuggingFace.
 - [ ] **Halo 1.3.0 SFT Training on Modal (`H200:8`):** 2-step smoke test, then full EP=8 LoRA SFT & held-out eval via `robotdev/modal_jobs/train_halo.py`.
 - [ ] **Iterative Offline GRPO Ablation on Modal (`H200:8`):** Collect prefix-branched on-policy rollouts (`robotdev/data/collect_grpo_rollouts.py`, `G=4..8`) from the SFT checkpoint across the 12 train tasks; train **GRPO-Unguarded** vs. **GRPO + White Circle** on identical budget; compare real reward hacks and held-out generalization.
 - [ ] **Stage B — Zero-Privileged-State Visuomotor Student Distillation + DAgger (Days 6–7, after SFT + GRPO checkpoints work):** Implement `robotdev/student/distill.py` (heavy visual + dynamics DR rollouts -> lightweight ResNet-18/CNN + action-chunking 50–100 Hz student taking RGB + `(q, qd)` only + 1 round DAgger) and evaluate both Teacher Success and Vision Student Success on held-out tasks.
 - [ ] **Final Eval & Visuals:** Evaluate Base vs. SFT vs. GRPO-Unguarded vs. GRPO+WhiteCircle (+ Stage B Vision Student) on identical fresh held-out seeds; render 1× real-time MP4 comparisons (Attempt 1 → Final, Base vs. SFT vs. GRPO, Unguarded vs. White Circle, Robot-Use vs. Robot-Dev, Privileged Teacher vs. Vision Student).
-- [ ] **Demo & Final Submission:** Deploy live fresh-seed inference via **Baseten** + **Modal**; publish public model, datasets, and MP4s on **HuggingFace** (with White Circle Halo Competition cards); build public no-sign-in **Lovable** writeup ("Robot-Dev Studio") + X post (`finetune.post`); verify clean-checkout `finetune.eval_command` dependency handling; finalize `competition/submission.yaml` + `competition/SUBMISSION.md`; scan trajectories with TruffleHog; push to public fork before Dec 10, 11:59 PM CET.
+- [ ] Review and publish the Hugging Face Space, model and datasets. Include White Circle Halo Competition cards and link the writeup from the X post (`finetune.post`). Verify `finetune.eval_command` in a clean checkout. Finalize `competition/submission.yaml` and `competition/SUBMISSION.md`, scan trajectories with TruffleHog and push to the public fork before the cutoff.
