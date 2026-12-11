@@ -14,7 +14,7 @@
   const notes = {
     wide: 'Blue-tape maze · Sim to real',
     maze: 'Blue-tape maze · Selected run',
-    balance: 'Balance after two pushes · Selected run',
+    balance: 'Balance recovery · Selected run',
     orbit: 'Counterclockwise orbit · Ball exits at the end',
   };
   const rates = [1, 1.5, 2, 0.5];
@@ -32,7 +32,7 @@
     const frame = Math.floor(video.currentTime * 30);
     const wide = clip === 'wide';
     realBadge.hidden = wide && frame < 124;
-    simBadge.hidden = !wide || (frame >= 139 && frame < 204);
+    simBadge.hidden = !wide || (frame >= 140 && frame < 201);
     if (!wide && trace.ariaPressed === 'true') drawHeroTrace(clip);
   }
 

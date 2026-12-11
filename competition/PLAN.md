@@ -18,7 +18,7 @@ It matches the four selected transcripts to the local evaluation archive by scen
 
 ```bash
 node competition/prepare_space.mjs /data/halo-robotdev
-ffmpeg -i "$HOME/Downloads/Maze-Run-Clean-Wide.mp4" -map 0:v:0 -map 0:a:0 -map_metadata -1 \
+ffmpeg -i "$HOME/Downloads/Maze-Run-Grip-Fixed-Wide.mp4" -map 0:v:0 -map 0:a:0 -map_metadata -1 \
   -c:v libx264 -preset medium -threads 6 -crf 20 -maxrate 4400k -bufsize 4800k -g 30 \
   -pix_fmt yuv420p -c:a copy -movflags +faststart -y competition/space/media/wide.mp4
 node competition/import_space.mjs /data/halo-robotdev ../halo-private-space-fable/hf_space

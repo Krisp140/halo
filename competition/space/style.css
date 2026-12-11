@@ -112,11 +112,11 @@ option{background:var(--panel)}
 #results{padding-top:0}
 .comparison{position:relative;isolation:isolate;container-type:inline-size;max-width:1600px;margin:auto}
 .balance-film{position:absolute;inset:0;overflow:clip;background:#111215}
-.balance-camera{position:absolute;left:65%;top:50%;height:max(100%,46.125cqw);aspect-ratio:16/9;transform:translate(-50%,-50%)}
+.balance-camera{position:absolute;left:69%;top:50%;height:max(100%,46.125cqw);aspect-ratio:16/9;transform:translate(-50%,-50%)}
 .balance-camera video{display:block;width:100%;height:100%;cursor:pointer;object-fit:contain}
 .balance-camera .trail{stroke-width:4.5;stroke-linejoin:round;stroke-linecap:round}
 .balance-film:before{content:"";position:absolute;inset:0;z-index:1;pointer-events:none;background:
-  linear-gradient(90deg,var(--bg) 24.25%,#0b0c0ee8 33%,#0b0c0ec9 40%,#0b0c0e7d 46%,transparent 55%),
+  linear-gradient(90deg,var(--bg) 32%,#0b0c0ec9 40%,#0b0c0e7d 46%,transparent 55%),
   linear-gradient(0deg,#090a0bc9,transparent 14%,transparent 88%,#08090b55)}
 .balance-film .badge{position:absolute;z-index:1;top:2.5cqw;right:2.7cqw;margin:0;padding:.65em .95em;gap:.8em;
   font-size:clamp(11px,1cqw,15px);letter-spacing:.065em;color:white;background:#0b0c0edb;border:1px solid #ffffff2a;border-radius:5px}
@@ -167,6 +167,7 @@ option{background:var(--panel)}
 #explanation{max-width:74ch;font-size:15px;line-height:1.6}
 .metric-name{color:var(--body);font-size:11.5px}
 @media(min-width:861px) and (max-width:1090px){
+  .balance-camera{left:73%}
   .progression{width:51%;padding:3cqw}
   .checkpoint:nth-child(2){width:68%}
   .checkpoint{padding:13px 5px}

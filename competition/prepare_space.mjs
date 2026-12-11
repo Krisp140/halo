@@ -110,7 +110,7 @@ if (!process.argv.includes('--scores-only')) {
   const clips = {};
   const runs = join(root, 'tmp/real_rig_runs');
   for (const [name, id] of Object.entries({
-    maze: '20261211_111647', balance: '20261209_162643', orbit: '20261210_112330',
+    maze: '20261211_111647', balance: '20261211_114344', orbit: '20261210_112330',
   })) {
     const run = 'run_' + id;
     const src = join(runs, 'picker_assets', run + '_720p_h264.mp4');
