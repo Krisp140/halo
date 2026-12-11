@@ -95,6 +95,35 @@ test('every recording identifies its physical or simulated source', () => {
   assert.doesNotMatch(html, /all videos are simulation/i);
 });
 
+test('the repair video leads directly to the interactive episode', () => {
+  const comparison = html.slice(html.indexOf('<figure id="debug_attempt1_vs_attempt2"'), html.indexOf('<section id="viewer"'));
+  assert.match(comparison, /href="#viewer"/);
+  assert.doesNotMatch(comparison, /<pre|class="terminal"/);
+});
+
+test('one player groups the three student recordings with the maze selected', () => {
+  const group = html.slice(html.indexOf('id="student-player"'), html.indexOf('id="delays"'));
+  const tabs = [...group.matchAll(/aria-controls="([^"]+)" aria-pressed="(\w+)"/g)];
+  assert.deepEqual(tabs.map(m => m.slice(1)), [
+    ['student_maze', 'true'],
+    ['student_double_poke_teacher_vs_student', 'false'],
+    ['student_center_drop_base_vs_rft_wc', 'false'],
+  ]);
+  const panels = [...group.matchAll(/<figure id="([^"]+)"( hidden)?>/g)];
+  assert.deepEqual(panels.map(m => m[1]), tabs.map(m => m[1]));
+  assert.deepEqual(panels.map(m => Boolean(m[2])), [false, true, true]);
+  assert.equal(group.match(/<video /g).length, 3);
+});
+
+test('Project facts links to the checkpoint, training datasets and source branch', () => {
+  const facts = html.slice(html.indexOf('id="facts"'), html.indexOf('id="materials"'));
+  assert.deepEqual([...facts.matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(m => m[1]), [
+    'https://huggingface.co/Kristian1/nemotron-3.5-lightning-tray-ball-rft-whitecircle',
+    'https://huggingface.co/datasets/Kristian1/halo-tray-ball-datasets',
+    'https://github.com/Krisp140/halo/tree/work/robotdev',
+  ]);
+});
+
 test('the results pair the interactive simulation tree with the balance recording', () => {
   const banner = html.slice(html.indexOf('id="results"'), html.indexOf('id="tasks"'));
   assert.match(banner, /Simulation.*id="metric-name"/);

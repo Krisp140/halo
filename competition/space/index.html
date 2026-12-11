@@ -217,6 +217,7 @@
     <div class="wrap">
       <div class="eyebrow numbered">02 <b></b> Method</div>
       <h2 id="method-title">How the robot learns</h2>
+      <p class="subcopy">A ball can roll off the tray before a language model finishes one reply. Nemotron writes a Python controller that reacts 100 times a second, then uses simulation traces to repair its code.</p>
       <div class="replays">
         <div class="tabs" role="group" aria-label="Controller comparisons">
           <button aria-controls="rate_2hz_vs_100hz_edge_save" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>2 Hz vs. 100 Hz</button>
@@ -230,31 +231,8 @@
         <figure id="debug_attempt1_vs_attempt2" hidden>
           <div class="film-label"><span class="badge"><i></i>Simulation</span>L-maze · Development seed 520000</div>
           <video controls muted playsinline preload="metadata" poster="media/debug_attempt1_vs_attempt2.jpg" src="media/debug_attempt1_vs_attempt2.mp4" aria-label="The first controller stalls at a wall. The repaired controller navigates both bends of the L-maze."></video>
-          <figcaption>Guarded RFT + WC, run 3. The first policy passed <strong>0/4</strong> development worlds. After reading the failure trace, Nemotron repaired it and passed <strong>4/4</strong>, then <strong>8/8</strong> hidden worlds. <a href="#viewer">Inspect the tool calls ↓</a></figcaption>
+          <figcaption>In run 3, the first policy failed all four development tests. The repaired policy passed <strong>4/4</strong> development tests and <strong>8/8</strong> hidden worlds. Across all three L-maze runs, guarded RFT + WC passed <strong>8/24</strong>. <a href="#viewer">Inspect the repair ↓</a></figcaption>
         </figure>
-      </div>
-      <div class="story">
-        <div class="prose">
-          <h3>First, teach Nemotron to fix its code</h3>
-          <p>A ball can roll off the tray while a language model is still answering. Robot-Dev puts Nemotron in charge of writing the controller. The Python code handles each movement.</p>
-          <p>In one L-maze attempt, the ball kept returning to the closest waypoint. The simulator reported a final error of 224 mm in all four development worlds. Nemotron rewrote the policy to remember its place in the route and move on within 40 mm of a waypoint.</p>
-          <p>The repair passed all eight hidden worlds. The other two attempts failed. Across all three attempts, RFT + WC passed <strong>8 of 24</strong> worlds on this task.</p>
-        </div>
-        <div class="terminal">
-          <div class="terminal-top"><span>policy.py</span><span>L-maze &nbsp; / &nbsp; Attempt 03</span></div>
-          <div class="snippet">
-            <div>First policy <span>0/4 dev</span></div>
-            <pre><code>idx = int(np.argmin(dists))
-target = all_targets[idx]</code></pre>
-          </div>
-          <div class="snippet">
-            <div>Repaired policy <span>4/4 dev</span></div>
-            <pre><code>err = local_pos - target
-<span>if</span> np.hypot(err[0], err[1]) &lt; self.target_reached_dist:
-    self.wp_idx += 1</code></pre>
-          </div>
-          <div class="terminal-bottom"><span>Hidden worlds</span><strong>8/8 passed</strong></div>
-        </div>
       </div>
       <section id="viewer" aria-labelledby="viewer-title">
         <div class="eyebrow numbered">Episode viewer</div>
@@ -281,25 +259,33 @@ target = all_targets[idx]</code></pre>
           </div>
         </div>
       </section>
-      <div class="story">
-        <div class="prose">
-          <h3>Then, train a vision model to act</h3>
-          <p>The Python teacher can read the simulated ball position. The student learns to imitate the teacher using recent camera frames and joint measurements from both arms. It runs at 50 Hz.</p>
-          <p>The blue-tape maze is a separate experiment. The original controllers scored 0/24 in simulation. For the new setup, a hand-coded route gives the teacher a moving target. The student learned from 180 simulated demonstrations and 36 additional segments with teacher corrections.</p>
-          <p>Those corrections raised validation success from <strong>6/24 to 24/24</strong> on worlds used for checkpoint selection. The physical recordings above are selected demonstrations. They do not estimate a hardware success rate.</p>
-        </div>
-        <figure class="sim">
-          <div class="film-label"><span class="badge"><i></i>Simulation</span>Maze replica · Vision student</div>
-          <video controls playsinline muted preload="metadata" src="media/sim.mp4" aria-label="Simulation of the vision student guiding the ball through the blue-tape maze"></video>
-          <figcaption><span>Blue-tape maze in simulation</span><span>80 ms delay</span></figcaption>
-        </figure>
+      <div class="dataset" id="vision">
+        <h3>Training a vision model to act</h3>
+        <p>The Python teacher can read the simulated ball position. The vision student learns to imitate the teacher using camera frames and joint measurements from both arms.</p>
       </div>
-      <div class="replays">
+      <div class="replays" id="student-player">
         <div class="tabs" role="group" aria-label="Camera student comparisons">
-          <button aria-controls="student_double_poke_teacher_vs_student" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>Teacher vs. student</button>
+          <button aria-controls="student_maze" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>Blue-tape maze (sim)</button>
+          <button aria-controls="student_double_poke_teacher_vs_student" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Teacher vs. student</button>
           <button aria-controls="student_center_drop_base_vs_rft_wc" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Base vs. guarded students</button>
         </div>
-        <figure id="student_double_poke_teacher_vs_student">
+        <figure id="student_maze">
+          <div class="film-label"><span class="badge"><i></i>Simulation</span>Maze replica · 50 Hz · 80 ms delay · Seed 750000</div>
+          <div class="maze-demo">
+            <video controls playsinline muted preload="metadata" src="media/sim.mp4" aria-label="Vision student steering the ball through the simulated blue-tape maze"></video>
+            <div class="maze-result">
+              <div class="metric-name">Maze validation · Randomized worlds</div>
+              <div class="headline-scores">
+                <div><strong>6/24</strong><span>Imitation only</span></div>
+                <svg aria-label="to" viewBox="0 0 42 32"><path d="M1 16h39M27 3l13 13-13 13"/></svg>
+                <div><strong>24/24</strong><span>After corrections</span></div>
+              </div>
+              <p>The student first learned from 180 demonstrations. The teacher then supplied 36 correction segments. These scores come from the worlds used to select the checkpoint.</p>
+            </div>
+          </div>
+          <figcaption>The original controllers passed 0/24 tests on the blue-tape maze. In this separate experiment, a hand-coded route gives the teacher a moving target. The inset shows the camera view the student uses.</figcaption>
+        </figure>
+        <figure id="student_double_poke_teacher_vs_student" hidden>
           <div class="film-label"><span class="badge"><i></i>Simulation</span>Double push · Seed 750002</div>
           <video controls muted playsinline preload="metadata" poster="media/student_double_poke_teacher_vs_student.jpg" src="media/student_double_poke_teacher_vs_student.mp4" aria-label="Both the teacher with simulator state and the camera student recover from two pushes."></video>
           <figcaption>The 100 Hz teacher on the left reads the ball state. The 50 Hz student on the right uses joint measurements and a 128 × 128 camera view. Both passed this replay. The task was unseen by Nemotron, but the student trained on 180 demonstrations of it.</figcaption>
@@ -366,7 +352,7 @@ target = all_targets[idx]</code></pre>
         <p class="legend">BC means behavior cloning. DAgger adds teacher corrections. These are the validation worlds used for checkpoint selection. Rollouts kept include all 40 failed demonstrations for the base student. The first rig policy was edited by hand. Both maze students used a hand-coded route.</p>
       </details>
       <details class="fold" id="first-suite">
-        <summary>Figure 4 · Where training struggled on the first benchmark</summary>
+        <summary>Where training struggled on the first benchmark</summary>
         <div class="prose columns">
           <p>Before Tray-Ball, Robot-Dev tackled a broader set of Franka and YAM tasks, from retrieving an object from a narrow shelf to redirecting a moving puck. On six held-out tasks, the base model passed 0 of 144 simulated worlds and the supervised model passed 2.</p>
           <p>Direct preference optimization (DPO) reached 8/144 without White Circle, 2/144 with White Circle and 0/144 with the extra syntax filter. These experiments used different tasks, seeds and audit code. The Tray-Ball benchmark measures a narrower skill.</p>
@@ -405,11 +391,13 @@ target = all_targets[idx]</code></pre>
           <div><dt>Team lead</dt><dd>@Krisp140</dd></div>
           <div><dt>Track</dt><dd>White Circle Halo Competition · ft-nemotron</dd></div>
           <div><dt>Base model</dt><dd>nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</dd></div>
-          <div><dt>Checkpoint</dt><dd>Guarded RFT + WC, epoch 1 · <code>nemotron-tray-ball-rft-wc-ep1</code></dd></div>
+          <div><dt>Checkpoint</dt><dd><a href="https://huggingface.co/Kristian1/nemotron-3.5-lightning-tray-ball-rft-whitecircle" target="_blank" rel="noopener noreferrer">Guarded RFT + WC · Epoch 1 <svg aria-hidden="true"><use href="#diagonal"/></svg></a></dd></div>
+          <div><dt>Dataset</dt><dd><a href="https://huggingface.co/datasets/Kristian1/halo-tray-ball-datasets" target="_blank" rel="noopener noreferrer">Kristian1/halo-tray-ball-datasets <svg aria-hidden="true"><use href="#diagonal"/></svg></a></dd></div>
+          <div><dt>Evaluation</dt><dd>Six unseen tasks · 144 hidden worlds per checkpoint</dd></div>
           <div><dt>Training</dt><dd>Halo 1.3.0 · 8 H200s · Expert parallelism</dd></div>
           <div><dt>Simulation</dt><dd>Newton 1.8.0 · SolverSteel · 100 Hz · 5 ms step budget</dd></div>
           <div><dt>Hardware</dt><dd>Two i2rt YAM arms · 50 Hz vision policy</dd></div>
-          <div><dt>Source</dt><dd>Krisp140/halo · branch <code>work</code> · folder <code>robotdev/</code></dd></div>
+          <div><dt>Source</dt><dd><a href="https://github.com/Krisp140/halo/tree/work/robotdev" target="_blank" rel="noopener noreferrer">Krisp140/halo · work · robotdev/ <svg aria-hidden="true"><use href="#diagonal"/></svg></a></dd></div>
         </dl>
       </div>
       <details class="fold" id="materials">

@@ -101,7 +101,7 @@ function initReport() {
     const tag = split.value === 'unseen' ? 'unseen tasks' : 'training tasks';
     $('#sample').textContent = tasks.length + ' ' + tag + ' · ' + total + ' simulated worlds per checkpoint';
     $('#task-count').textContent = tasks.length;
-    $('#heat-label').textContent = 'Figure 3 · ' + metrics[metric][0] + ' · ' + tag;
+    $('#heat-label').textContent = metrics[metric][0] + ' · ' + tag;
     units.forEach(button => button.ariaPressed = String(button.dataset.unit === unit));
     $('#table-label').textContent = metrics[metric][1];
     $('#cell-info').textContent = 'Select a cell to see the three attempts on that task.';

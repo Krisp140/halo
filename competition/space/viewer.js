@@ -297,6 +297,7 @@
     $('.episode-tabs').append(tab);
   });
   openEpisode(0);
+  document.querySelector('#debug_attempt1_vs_attempt2 a').onclick = () => openEpisode(0);
   new ResizeObserver(centerTurn).observe($('#turns'));
   new IntersectionObserver(([entry]) => {
     visible = entry.intersectionRatio >= 0.5;

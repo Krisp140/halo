@@ -2,7 +2,7 @@
 // Requires FFmpeg and unzip. Only the derived media and public counts enter the Space.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -123,5 +123,8 @@ if (!process.argv.includes('--scores-only')) {
     console.log(name, clips[name].hz, 'Hz', clips[name].path.filter(Boolean).length, 'detections');
   }
   writeFileSync(join(media, 'tracks.js'), 'const clips = ' + JSON.stringify(clips) + ';\n');
-  copyFileSync(join(root, maze, 'real_maze_v2_vision_student_80ms_1x.mp4'), join(media, 'sim.mp4'));
+  // Crop the title strip in the frames because some browsers ignore H.264 crop offsets.
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', join(root, maze, 'real_maze_v2_vision_student_80ms_1x.mp4'),
+    '-map', '0:v:0', '-vf', 'crop=iw:ih-44:0:44', '-c:v', 'libx264', '-threads', '6', '-crf', '15',
+    '-pix_fmt', 'yuv420p', '-movflags', '+faststart', join(media, 'sim.mp4')]);
 }
