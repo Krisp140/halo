@@ -57,3 +57,39 @@ test('the top checkpoint follows the active metric and task split', () => {
 test('public results contain only scores and run labels', () => {
   assert.doesNotMatch(source, /https?:|\/data\/|session_id|api_key|messages|policy_code/i);
 });
+
+const evidenceSource = readFileSync(new URL('space/evidence.js', import.meta.url), 'utf8');
+const evidence = JSON.parse(evidenceSource.slice(evidenceSource.indexOf('{'), evidenceSource.lastIndexOf('}') + 1));
+const html = readFileSync(new URL('space/index.html', import.meta.url), 'utf8');
+
+test('work per episode distinguishes the supervised and guarded checkpoints', () => {
+  assert.deepEqual(evidence.usage.map(u => u.mean_tokens), [161349, 49158, 64572, 43822]);
+  assert.deepEqual(evidence.usage.map(u => u.mean_turns), [9.89, 5.67, 7.17, 5.89]);
+  assert.ok(evidence.usage.every(u => u.episodes === 18));
+  assert.equal((evidence.usage[0].mean_tokens / evidence.usage[1].mean_tokens).toFixed(1), '3.3');
+});
+
+test('student validation scores include the failed center-drop control and both maze runs', () => {
+  assert.equal(evidence.students.length, 13);
+  const scenarios = new Map(evidence.students.map(s => [s.id, s.randomized]));
+  assert.equal(scenarios.get('tray_ball_center_drop_base'), 0);
+  assert.equal(scenarios.get('tray_ball_14x11_real_maze_50hz'), 14);
+  assert.equal(scenarios.get('tray_ball_14x11_real_maze_50hz_v2'), 24);
+});
+
+test('preliminary manipulation trials stay separate from three-repeat results', () => {
+  const runs = evidence.manipulation.runs;
+  assert.equal(runs.filter(r => r.repeats === 1).length, 30);
+  const totals = runs.filter(r => r.repeats === 3).map(r => r.counts.reduce((a, b) => a + b));
+  assert.deepEqual(totals.sort((a,b) => a-b), [0, 0, 2, 2, 8]);
+});
+
+test('every recording identifies its physical or simulated source', () => {
+  const films = Array.from(html.matchAll(/<figure\b[^>]*>([\s\S]*?)<\/figure>/g), m => m[1]).filter(f => f.includes('<video'));
+  assert.equal(films.length, 8);
+  for (const film of films) {
+    assert.ok(film.includes('class="badge"'));
+    assert.ok(film.includes(film.includes('id="rig"') ? 'Real robot' : 'Simulation'));
+  }
+  assert.doesNotMatch(html, /all videos are simulation/i);
+});

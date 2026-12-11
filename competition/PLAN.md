@@ -11,15 +11,18 @@ White Circle extended the Halo Competition cutoff to Dec 13 at 11:59 PM PT (Dec 
 The [Robot-Dev Space](space/README.md) presents the Tray-Ball results and the physical maze, balance and orbit recordings.
 The original plan below describes the earlier manipulation experiments.
 
-To rebuild the Space from the local archive, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
+To rebuild the Space, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
+The second command reads the original comparison videos, posters and site data from the sibling Space served on port 8731.
+It matches the four selected transcripts to the local evaluation archive by scenario, run and repeat.
 
 ```bash
 node competition/prepare_space.mjs /data/halo-robotdev
+node competition/import_space.mjs /data/halo-robotdev ../halo-private-space-fable/hf_space
 node --test competition/space.test.mjs
 ```
 
 Open [the preview](space/index.html) in a browser. The Space root is `competition/space/`.
-The generated media stays outside Git. Include the entire folder contents, including the media, when packaging the Space.
+The generated media and tool transcripts stay outside Git. Include the entire folder contents when packaging the Space.
 
 ---
 
