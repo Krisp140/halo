@@ -10,6 +10,7 @@
   --muted:#96999f;
   --accent:#ff8845;
   --mono:Plex,monospace;
+  --bar-height:77px;
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;scroll-padding-top:15px}
@@ -28,7 +29,7 @@ svg.small{width:15px;height:15px}
 .wrap{width:min(89%,1340px);margin:auto}
 header{border-bottom:1px solid var(--line)}
 .bar,.brand,nav,.author,.actions,.primary,.secondary,.eyebrow,.section-head,.settings,.seg,.tabs,.tabs button,.controls,.controls button,.inset,.inset>*,.notes,.text-action,summary,footer .wrap,footer a{display:flex;align-items:center}
-.bar{height:77px;justify-content:space-between}
+.bar{height:var(--bar-height);justify-content:space-between}
 .brand{gap:10px;font-size:21px;font-weight:660;letter-spacing:-.05em}
 .brand svg{width:36px;height:36px;overflow:visible;stroke:#fafafa;stroke-width:3.3}
 nav{gap:clamp(24px,3.2vw,54px);font-size:14px;color:var(--body);font-weight:480}
@@ -36,14 +37,13 @@ nav a:hover,.author:hover,.text-action:hover,footer a:hover{color:white}
 .author{gap:9px;color:var(--body);font-size:14px;font-weight:510}
 .author svg:first-child{stroke:none;fill:currentColor;width:19px;height:19px}
 .author svg:last-child{color:var(--muted)}
-.hero{display:grid;grid-template-columns:42fr 53fr;column-gap:5%;align-items:center}
-.hero{padding-block:clamp(48px,5.7vw,96px)}
+.hero{display:grid;align-items:center}
 .eyebrow,.metric-name{font:400 12px/1.45 var(--mono);letter-spacing:.075em;text-transform:uppercase}
 .eyebrow{gap:11px;color:var(--body)}
 h1,h2,h3{font-weight:540;text-wrap:balance}
-h1{font-size:clamp(40px,5.7vw,97px);font-weight:560;letter-spacing:-.066em;line-height:1.015;margin-bottom:24px}
+h1{font-size:min(5.8vw,111px);font-weight:560;letter-spacing:-.066em;line-height:1.015;margin-bottom:24px}
 h1 span{color:var(--accent)}
-.intro p{font-size:clamp(17px,1.42vw,22px);color:var(--body);line-height:1.55;max-width:47ch;text-wrap:pretty}
+.intro p{font-size:clamp(17px,1.46vw,24px);color:var(--body);line-height:1.55;max-width:47ch;text-wrap:pretty}
 .actions{gap:14px;margin-top:32px}
 .primary,.secondary{border-radius:8px;font-weight:570;gap:14px;justify-content:center;font-size:15px;min-height:47px;padding:0 21px}
 .primary{background:var(--accent);color:#1c0f07}
@@ -228,12 +228,11 @@ footer{color:var(--muted);font-size:13px;border-top:1px solid var(--line);paddin
 footer a{gap:7px;color:var(--body)}
 footer svg{transform:rotate(180deg)}
 @media(max-width:1050px){
+  :root{--bar-height:68px}
   .wrap{width:91%}
-  .hero{column-gap:4%}
   h1{margin-bottom:20px}
   .actions{margin-top:24px}
   .intro p,.prose,dd{font-size:15px}
-  .bar{height:68px}
   .inset{padding:10px}
   .controls{padding:24px 10px 4px;gap:7px}
 }
@@ -305,8 +304,14 @@ footer svg{transform:rotate(180deg)}
 
 /* Guarded headline and the two training stages */
 @media(min-width:861px){
-  .bar,.hero{width:min(93%,1580px)}
-  .hero{grid-template-columns:45fr 52fr;column-gap:3%}
+  .bar,.hero{width:min(94%,1800px)}
+  .hero{
+    grid-template-columns:45fr 52fr;
+    column-gap:3%;
+    scroll-margin-top:var(--bar-height);
+    min-height:calc(min(100svh,1200px) - var(--bar-height) - 1px);
+    padding-block:clamp(22px,5svh,72px)
+  }
   .intro .metric-name{font-size:clamp(11px,.93vw,14px)}
   .intro .primary,.intro .secondary{min-height:50px;font-size:16px}
 }

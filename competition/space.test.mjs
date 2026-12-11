@@ -64,6 +64,14 @@ const evidenceSource = readFileSync(new URL('space/evidence.js', import.meta.url
 const evidence = JSON.parse(evidenceSource.slice(evidenceSource.indexOf('{'), evidenceSource.lastIndexOf('}') + 1));
 const html = readFileSync(new URL('space/index.html', import.meta.url), 'utf8');
 
+test('the browser tab uses the black tray while the header keeps its animated artwork', () => {
+  const icon = readFileSync(new URL('space/mark.svg', import.meta.url), 'utf8');
+  assert.match(html, /rel="icon"[^>]*href="mark\.svg\?v=\d+"/);
+  assert.match(icon, /<g[^>]*stroke="#000"/);
+  assert.match(icon, /<circle[^>]*fill="#ff813c"/);
+  assert.match(html, /class="brand">\s*<svg[\s\S]*?id="tray"/);
+});
+
 test('the logo counter-tilts, overshoots and settles after a nudge from either side', () => {
   for (const direction of [-1, 1]) {
     const catchPose = balancePose(0.25, 0, direction);
