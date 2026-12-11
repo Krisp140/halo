@@ -8,15 +8,19 @@ White Circle extended the Halo Competition cutoff to Dec 13 at 11:59 PM PT (Dec 
 
 ## Hugging Face Space
 
-The [Robot-Dev Space](space/README.md) presents the Tray-Ball results and the physical maze, balance and orbit recordings.
+The [Robot-Dev Space](space/README.md) opens with a wide comparison of the simulated and physical maze runs.
+The Maze, Balance and Orbit tabs show the overhead recordings with ball tracking.
 The original plan below describes the earlier manipulation experiments.
 
 To rebuild the Space, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
-The second command reads the original comparison videos, posters and site data from the sibling Space served on port 8731.
+The import script reads the original comparison videos, posters and site data from the sibling Space served on port 8731.
 It matches the four selected transcripts to the local evaluation archive by scenario, run and repeat.
 
 ```bash
 node competition/prepare_space.mjs /data/halo-robotdev
+ffmpeg -i "$HOME/Downloads/Maze-Run-Clean-Wide.mp4" -map 0:v:0 -map 0:a:0 -map_metadata -1 \
+  -c:v libx264 -preset medium -threads 6 -crf 20 -maxrate 4400k -bufsize 4800k -g 30 \
+  -pix_fmt yuv420p -c:a copy -movflags +faststart -y competition/space/media/wide.mp4
 node competition/import_space.mjs /data/halo-robotdev ../halo-private-space-fable/hf_space
 node --test competition/space.test.mjs
 ```

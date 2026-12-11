@@ -5,19 +5,33 @@
   const video = byId('rig');
   const player = byId('player');
   const trace = byId('path');
+  const overlay = player.querySelector('.overlay');
+  const sound = byId('sound');
+  const realBadge = byId('real-badge');
+  const simBadge = byId('sim-badge');
   const tabs = document.querySelectorAll('[data-clip]');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const notes = {
+    wide: 'Blue-tape maze · Sim to real',
     maze: 'Blue-tape maze · Selected run',
     balance: 'Balance after two pushes · Selected run',
     orbit: 'Counterclockwise orbit · Ball exits at the end',
   };
   const rates = [1, 1.5, 2, 0.5];
-  let clip = 'maze';
+  let clip = 'wide';
   let lastPoint = -1;
 
   function clock(seconds) {
     return Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+  }
+
+  function paintSource() {
+    // The 30 fps wide edit reveals the real rig, then adds the simulation on the right.
+    const frame = Math.floor(video.currentTime * 30);
+    const wide = clip === 'wide';
+    realBadge.hidden = wide && frame < 124;
+    simBadge.hidden = !wide || (frame >= 139 && frame < 204);
+    if (!wide && trace.ariaPressed === 'true') drawTrace();
   }
 
   function drawTrace() {
@@ -75,7 +89,7 @@
       scrub.value = video.currentTime;
       scrub.style.setProperty('--position', (length ? video.currentTime / length * 100 : 0) + '%');
       scrub.setAttribute('aria-valuetext', clock(video.currentTime) + ' of ' + clock(length));
-      if (frameBox === player && typeof clips !== 'undefined' && trace.ariaPressed === 'true') drawTrace();
+      if (frameBox === player) paintSource();
     }
 
     function tick() {
@@ -149,6 +163,7 @@
     const container = document.createElement('div');
     container.className = 'film';
     const controls = template.cloneNode(true);
+    controls.querySelector('#sound').remove();
     for (const child of controls.children) {
       child.className = child.id;
       child.removeAttribute('id');
@@ -158,6 +173,12 @@
     bindControls(media, container);
   }
   const { paint, play } = bindControls(video, player);
+  sound.onclick = () => { video.muted = !video.muted; };
+  video.addEventListener('volumechange', () => {
+    sound.title = video.muted ? 'Unmute recording' : 'Mute recording';
+    sound.setAttribute('aria-label', sound.title);
+    sound.querySelector('use').setAttribute('href', video.muted ? '#muted' : '#audible');
+  });
   video.addEventListener('loadeddata', () => byId('missing').hidden = true);
   tabs.forEach(tab => tab.onclick = () => select(tab.dataset.clip));
   function select(name) {
@@ -171,9 +192,15 @@
     }
     tabs.forEach(tab => tab.ariaPressed = String(tab.dataset.clip === name));
     byId('clip-note').textContent = notes[name];
-    byId('rate').textContent = clips[name].hz.toFixed(2) + ' Hz';
-    byId('rate').title = 'Mean control rate · ' + clips[name].run;
-    video.setAttribute('aria-label', 'Two physical YAM arms, overhead view. ' + notes[name]);
+    const wide = name === 'wide';
+    sound.hidden = !wide;
+    trace.hidden = wide;
+    overlay.toggleAttribute('hidden', wide || trace.ariaPressed !== 'true');
+    byId('rate').textContent = wide ? '1080p' : clips[name].hz.toFixed(2) + ' Hz';
+    byId('rate').title = wide ? 'Wide view' : 'Mean control rate · ' + clips[name].run;
+    video.setAttribute('aria-label', wide
+      ? 'Simulated maze, then the real robot on the left and simulation on the right'
+      : 'Two physical YAM arms, overhead view. ' + notes[name]);
     lastPoint = -1;
     paint();
   }
@@ -193,13 +220,11 @@
   }
   trace.onclick = () => {
     trace.ariaPressed = String(trace.ariaPressed !== 'true');
-    player.querySelector('.overlay').style.display = trace.ariaPressed === 'true' ? '' : 'none';
+    overlay.toggleAttribute('hidden', trace.ariaPressed !== 'true');
     paint();
   };
   if (typeof clips === 'undefined') {
-    byId('missing').hidden = false;
-    player.parentElement.querySelectorAll('button,input').forEach(el => el.disabled = true);
-    return;
+    tabs.forEach(tab => tab.disabled = tab.dataset.clip !== 'wide');
   }
   select(clip);
   if (!motion.matches) play();

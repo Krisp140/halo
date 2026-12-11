@@ -22,6 +22,8 @@
   <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
   <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
   <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8Z" fill="currentColor"/></symbol>
+  <symbol id="muted" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m-5 0 5-5"/></symbol>
+  <symbol id="audible" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6m3-9q6 6 0 12"/></symbol>
   <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
   <symbol id="trace" viewBox="0 0 24 24"><circle cx="5" cy="17.5" r="2.6"/><path d="M7.6 17.5H17a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h9"/><circle cx="18.5" cy="5.5" r="2.5"/></symbol>
   <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
@@ -61,14 +63,15 @@
     </div>
     <figure class="showcase">
       <div class="player" id="player">
-        <video id="rig" muted playsinline loop preload="auto" src="media/maze.mp4" aria-label="Physical maze run, overhead view" aria-describedby="caption"></video>
-        <svg class="overlay" viewBox="0 0 1280 720" aria-hidden="true">
+        <video id="rig" muted playsinline loop preload="auto" src="media/wide.mp4" aria-label="Maze run in simulation and on the real robot" aria-describedby="caption"></video>
+        <svg class="overlay" viewBox="0 0 1280 720" aria-hidden="true" hidden>
           <path id="trail" stroke-linejoin="round" stroke-linecap="round"/>
           <circle id="tracker" r="54" visibility="hidden"/>
         </svg>
         <div class="inset">
-          <div class="badge"><i></i>Real robot</div>
-          <button id="path" type="button" aria-pressed="true" title="Show estimated ball path"><svg aria-hidden="true"><use href="#trace"/></svg>Path</button>
+          <div class="badge" id="real-badge" hidden><i></i>Real robot</div>
+          <div class="badge" id="sim-badge"><i></i>Simulation</div>
+          <button id="path" type="button" aria-pressed="true" title="Show estimated ball path" hidden><svg aria-hidden="true"><use href="#trace"/></svg>Path</button>
         </div>
         <div class="controls">
           <button id="toggle" aria-label="Play recording"><svg aria-hidden="true"><use href="#play"/></svg></button>
@@ -77,11 +80,16 @@
           <span id="duration"></span>
           <button id="speed" aria-label="Playback speed, 1 times">1×</button>
           <button id="full" aria-label="Full screen"><svg aria-hidden="true"><use href="#expand"/></svg></button>
+          <button id="sound" aria-label="Unmute recording" title="Unmute recording"><svg aria-hidden="true"><use href="#muted"/></svg></button>
         </div>
         <p id="missing" hidden>Recording unavailable. The benchmark below works without video.</p>
       </div>
-      <div class="tabs" role="group" aria-label="Hardware recording">
-        <button data-clip="maze" aria-pressed="true">
+      <div class="tabs" role="group" aria-label="Featured recordings">
+        <button data-clip="wide" aria-pressed="true">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M12 4v16M6 10l3 2-3 2zM17 10l2 2-2 2"/></svg>
+          Sim to real
+        </button>
+        <button data-clip="maze" aria-pressed="false">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21V3h18v18h-9V8h4M7.5 3v8m0 5v5M16 13h5"/></svg>
           Maze
         </button>
@@ -94,7 +102,7 @@
           Orbit
         </button>
       </div>
-      <figcaption id="caption" aria-live="polite"><span id="clip-note">Selected maze run</span><span id="rate"></span></figcaption>
+      <figcaption id="caption" aria-live="polite"><span id="clip-note">Blue-tape maze · Sim to real</span><span id="rate"></span></figcaption>
     </figure>
   </section>
   <section class="block" id="results" aria-labelledby="benchmark">

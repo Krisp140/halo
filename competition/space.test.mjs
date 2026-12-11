@@ -93,3 +93,12 @@ test('every recording identifies its physical or simulated source', () => {
   }
   assert.doesNotMatch(html, /all videos are simulation/i);
 });
+
+test('the wide edit opens muted and the tracked maze remains a separate choice', () => {
+  assert.match(html, /<video id="rig"[^>]* muted [^>]*src="media\/wide\.mp4"/);
+  assert.match(html, /data-clip="wide" aria-pressed="true"/);
+  assert.match(html, /data-clip="maze" aria-pressed="false"/);
+  assert.match(html, /id="real-badge" hidden/);
+  assert.match(html, /id="sim-badge">.*Simulation/);
+  assert.match(html, /id="sound" aria-label="Unmute recording"/);
+});
