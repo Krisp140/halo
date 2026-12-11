@@ -39,10 +39,8 @@ nav a:hover,.author:hover,.text-action:hover,footer a:hover{color:white}
 .hero{padding-block:clamp(48px,5.7vw,96px)}
 .eyebrow,.metric-name{font:400 12px/1.45 var(--mono);letter-spacing:.075em;text-transform:uppercase}
 .eyebrow{gap:11px;color:var(--body)}
-.sigil{width:15px;height:15px;border:2px solid var(--white);border-radius:50%}
-.slash{color:#66696e}
 h1,h2,h3{font-weight:540;text-wrap:balance}
-h1{font-size:clamp(40px,5.7vw,97px);font-weight:560;letter-spacing:-.066em;line-height:1.015;margin:28px 0 24px}
+h1{font-size:clamp(40px,5.7vw,97px);font-weight:560;letter-spacing:-.066em;line-height:1.015;margin-bottom:24px}
 h1 span{color:var(--accent)}
 .intro p{font-size:clamp(17px,1.42vw,22px);color:var(--body);line-height:1.55;max-width:47ch;text-wrap:pretty}
 .actions{gap:14px;margin-top:32px}
@@ -94,7 +92,6 @@ figcaption{font:12px/1.4 var(--mono);color:var(--muted);letter-spacing:0;justify
 figcaption span+span{white-space:nowrap}
 .block{border-top:1px solid var(--line);padding:clamp(48px,4.7vw,76px) 0 clamp(60px,6vw,100px)}
 .numbered{color:var(--accent);margin-bottom:13px}
-.numbered b{height:1px;width:26px;background:currentColor;opacity:.65}
 .section-head,.notes,summary,footer .wrap{justify-content:space-between}
 h2{font-size:clamp(34px,3.2vw,50px);letter-spacing:-.052em;line-height:1.15}
 h3{font-size:clamp(22px,1.88vw,28px);letter-spacing:-.035em;line-height:1.25;color:var(--white)}
@@ -128,10 +125,8 @@ option{background:var(--panel)}
 .balance-film:is(:fullscreen,.theater) .controls{left:2%}
 .comparison:has(.theater){container-type:normal;z-index:10}
 .comparison:has(.theater) .progression{visibility:hidden}
-.progression{position:relative;z-index:2;width:48%;padding:2.7cqw 3.5cqw 2.3cqw;min-height:46.125cqw}
-.progression .eyebrow{font-size:clamp(11px,1cqw,15px);gap:1cqw}
-.progression .eyebrow i{height:.58em;width:.58em;background:#73bbff;border-radius:50%}
-#benchmark{font-size:4.45cqw;line-height:1.05;margin:1.22cqw 0 .95cqw;letter-spacing:-.056em}
+.progression{position:relative;z-index:2;display:flex;flex-direction:column;justify-content:center;width:48%;padding:2.7cqw 3.5cqw 2.3cqw;min-height:46.125cqw}
+#benchmark{font-size:4.45cqw;line-height:1.05;margin-bottom:.95cqw;letter-spacing:-.056em}
 #sample{font-size:clamp(13px,1.32cqw,20px);color:#c5c7ca;text-wrap:pretty}
 #checkpoints{--gap:1.7cqw;--link:2.6cqw;--wire:#9da1a5;position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
   gap:var(--link) var(--gap);text-align:center;margin-top:1.8cqw}
@@ -175,8 +170,7 @@ option{background:var(--panel)}
 }
 @media(max-width:860px){
   .progression{width:min(90%,600px);margin:auto;padding:36px 0 24px}
-  .progression .eyebrow{gap:10px}
-  #benchmark{font-size:clamp(32px,8vw,44px);margin:12px 0 8px}
+  #benchmark{font-size:clamp(32px,8vw,44px);margin-bottom:8px}
   #checkpoints{--gap:clamp(12px,3cqw,22px);--link:clamp(22px,5cqw,30px);margin-top:22px}
   .checkpoint{padding:14px 6px}
   .checkpoint:nth-child(2){width:min(100%,260px)}
@@ -239,7 +233,7 @@ footer svg{transform:rotate(180deg)}
 @media(max-width:1050px){
   .wrap{width:91%}
   .hero{column-gap:4%}
-  h1{margin:20px 0}
+  h1{margin-bottom:20px}
   .actions{margin-top:24px}
   .intro p,.prose,dd{font-size:15px}
   .bar{height:68px}
@@ -276,7 +270,6 @@ footer svg{transform:rotate(180deg)}
   .seg button{padding:0 10px}
   .eyebrow,.metric-name{font-size:11px}
   .intro p{font-size:16px;line-height:1.55}
-  h1{margin:20px 0}
   .hero{padding-block:34px}
   .player{border-radius:9px}
   .controls{gap:6px;font-size:11px}
@@ -318,7 +311,7 @@ footer svg{transform:rotate(180deg)}
 @media(min-width:861px){
   .bar,.hero{width:min(93%,1580px)}
   .hero{grid-template-columns:45fr 52fr;column-gap:3%}
-  .intro .eyebrow,.intro .metric-name{font-size:clamp(11px,.93vw,14px)}
+  .intro .metric-name{font-size:clamp(11px,.93vw,14px)}
   .intro .primary,.intro .secondary{min-height:50px;font-size:16px}
 }
 .hero-result{margin-top:24px}

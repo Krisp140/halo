@@ -47,7 +47,6 @@
 <main>
   <section class="wrap hero" id="demos" aria-labelledby="intro">
     <div class="intro">
-      <div class="eyebrow"><span class="sigil"></span> Halo Competition <span class="slash">/</span> ft-nemotron</div>
       <h1 id="intro">Nemotron writes<br>robot controllers<span>.</span></h1>
       <p>We trained Nemotron 3.5 Lightning with Halo to write and debug 100 Hz controllers. A vision model learns from their simulations and drives two YAM arms at 50&nbsp;Hz.</p>
       <div class="hero-result">
@@ -110,7 +109,6 @@
   <section class="block" id="results" aria-labelledby="benchmark">
     <div class="comparison">
       <div class="progression" aria-live="polite" aria-atomic="true">
-        <div class="eyebrow">01 <i></i>Simulation <span class="slash">/</span> <span id="metric-name"></span></div>
         <h2 id="benchmark">Tray-Ball results</h2>
         <p id="sample"></p>
         <div id="checkpoints" role="group" aria-label="Training progression"></div>
@@ -215,7 +213,6 @@
   </section>
   <section class="block" id="method" aria-labelledby="method-title">
     <div class="wrap">
-      <div class="eyebrow numbered">02 <b></b> Method</div>
       <h2 id="method-title">How the robot learns</h2>
       <p class="subcopy">A ball can roll off the tray before a language model finishes one reply. Nemotron writes a Python controller that reacts 100 times a second, then uses simulation traces to repair its code.</p>
       <div class="replays">
@@ -369,7 +366,6 @@
   </section>
   <section class="block" id="reproduce" aria-labelledby="reproduce-title">
     <div class="wrap">
-      <div class="eyebrow numbered">03 <b></b> Resources</div>
       <div class="section-head"><h2 id="reproduce-title">Reproduce the evaluation</h2><button class="secondary" id="json"><svg aria-hidden="true"><use href="#download"/></svg>Results JSON</button></div>
       <div class="prose reproduction">
         <p>From the Robot-Dev checkout, set <code>VLLM_BASE_URL</code> to the <code>/v1</code> endpoint and <code>MODEL</code> to the served checkpoint name. Run once per checkpoint. For fresh worlds on training tasks, change the split from <code>eval</code> to <code>train</code> and use a separate output directory.</p>

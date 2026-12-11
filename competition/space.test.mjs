@@ -124,9 +124,16 @@ test('Project facts links to the checkpoint, training datasets and source branch
   ]);
 });
 
+test('the opening and results sections lead with their titles', () => {
+  assert.match(html, /<div class="intro">\s*<h1 id="intro">/);
+  assert.match(html, /<div class="progression"[^>]*>\s*<h2 id="benchmark">/);
+  assert.doesNotMatch(html, /id="metric-name"|class="sigil"/);
+  assert.match(html, /<dt>Track<\/dt><dd>White Circle Halo Competition · ft-nemotron/);
+});
+
 test('the results pair the interactive simulation tree with the balance recording', () => {
   const banner = html.slice(html.indexOf('id="results"'), html.indexOf('id="tasks"'));
-  assert.match(banner, /Simulation.*id="metric-name"/);
+  assert.match(banner, /id="sample"/);
   assert.match(banner, /id="checkpoints"/);
   assert.match(banner, /id="balance-video" src="media\/balance\.mp4"/);
   assert.match(banner, /Real robot · Balance/);

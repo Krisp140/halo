@@ -67,7 +67,7 @@ function initReport() {
     const [, sft, unguarded, guarded] = stages;
     const passes = n => Math.abs(n) + (Math.abs(n) === 1 ? ' pass' : ' passes');
     const compare = n => n === 0 ? 'kept the same score' : (n < 0 ? 'lost ' : 'added ') + passes(n);
-    $('#metric-name').textContent = metrics[metric][0];
+    $('#checkpoints').setAttribute('aria-label', metrics[metric][0] + ' in simulation by checkpoint');
     $('#headline').textContent = 'SFT ' + compare(sft.change);
     $('#explanation').textContent = 'Both rejection fine-tuning (RFT) runs started from the same supervised checkpoint. '
       + 'Unguarded RFT ' + compare(unguarded.change) + '. Guarded RFT with White Circle (WC) '
