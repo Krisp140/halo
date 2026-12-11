@@ -15,7 +15,6 @@
     wide: 'Simulated maze, then the real robot on the left and simulation on the right',
     maze: 'Overhead view of two YAM arms guiding a ball through the blue-tape maze',
     balance: 'Overhead view of two YAM arms recovering balance as a dowel nudges the ball',
-    orbit: 'Overhead view of a ball orbiting counterclockwise before leaving the tray',
   };
   const rates = [1, 1.5, 2, 0.5];
   const players = new Map();

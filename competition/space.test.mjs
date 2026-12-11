@@ -155,6 +155,7 @@ test('the results pair the interactive simulation tree with the balance recordin
 });
 
 test('the wide edit opens muted and the tracked maze remains a separate choice', () => {
+  assert.deepEqual([...html.matchAll(/data-clip="([^"]+)"/g)].map(m => m[1]), ['wide', 'maze', 'balance']);
   assert.match(html, /<video id="rig"[^>]* muted [^>]*src="media\/wide\.mp4"/);
   assert.match(html, /data-clip="wide" aria-pressed="true"/);
   assert.match(html, /data-clip="maze" aria-pressed="false"/);

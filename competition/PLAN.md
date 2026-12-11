@@ -9,7 +9,7 @@ White Circle extended the Halo Competition cutoff to Dec 13 at 11:59 PM PT (Dec 
 ## Hugging Face Space
 
 The [Robot-Dev Space](space/README.md) opens with a wide comparison of the simulated and physical maze runs.
-The Maze, Balance and Orbit tabs show the overhead recordings with ball tracking.
+The Maze and Balance tabs show the overhead recordings with ball tracking.
 The original plan below describes the earlier manipulation experiments.
 
 To rebuild the Space, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
