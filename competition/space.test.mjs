@@ -87,12 +87,21 @@ test('preliminary manipulation trials stay separate from three-repeat results', 
 
 test('every recording identifies its physical or simulated source', () => {
   const films = Array.from(html.matchAll(/<figure\b[^>]*>([\s\S]*?)<\/figure>/g), m => m[1]).filter(f => f.includes('<video'));
-  assert.equal(films.length, 8);
+  assert.equal(films.length, 9);
   for (const film of films) {
     assert.ok(film.includes('class="badge"'));
-    assert.ok(film.includes(film.includes('id="rig"') ? 'Real robot' : 'Simulation'));
+    assert.ok(film.includes(/id="(rig|balance-video)"/.test(film) ? 'Real robot' : 'Simulation'));
   }
   assert.doesNotMatch(html, /all videos are simulation/i);
+});
+
+test('the results pair the interactive simulation tree with the balance recording', () => {
+  const banner = html.slice(html.indexOf('id="results"'), html.indexOf('id="tasks"'));
+  assert.match(banner, /Simulation.*id="metric-name"/);
+  assert.match(banner, /id="checkpoints"/);
+  assert.match(banner, /id="balance-video" src="media\/balance\.mp4"/);
+  assert.match(banner, /Real robot · Balance/);
+  assert.doesNotMatch(banner, /media\/(wide|maze)\.mp4/);
 });
 
 test('the wide edit opens muted and the tracked maze remains a separate choice', () => {

@@ -19,9 +19,9 @@
   };
   const rates = [1, 1.5, 2, 0.5];
   const players = new Map();
+  const drawHeroTrace = traceRenderer(video, overlay);
   let active = null;
   let clip = 'wide';
-  let lastPoint = -1;
 
   function clock(seconds) {
     return Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
@@ -33,7 +33,7 @@
     const wide = clip === 'wide';
     realBadge.hidden = wide && frame < 124;
     simBadge.hidden = !wide || (frame >= 139 && frame < 204);
-    if (!wide && trace.ariaPressed === 'true') drawTrace();
+    if (!wide && trace.ariaPressed === 'true') drawHeroTrace(clip);
   }
 
   // Only the most visible player runs. A visitor's pause survives scrolling away and back.
@@ -69,24 +69,31 @@
     followViewport();
   });
 
-  function drawTrace() {
-    const path = clips[clip].path;
-    const idx = Math.min(Math.floor(video.currentTime * 15), path.length - 1);
-    if (idx === lastPoint) return;
-    lastPoint = idx;
-    const point = path[idx];
-    const tracker = byId('tracker');
-    tracker.setAttribute('visibility', point ? 'visible' : 'hidden');
-    if (point) {
-      tracker.setAttribute('cx', point[0]);
-      tracker.setAttribute('cy', point[1]);
-    }
-    const start = clip === 'maze' ? 0 : Math.max(0, idx - 75);
-    let d = '';
-    for (let i = start; i <= idx; i++) {
-      if (path[i]) d += (i === start || !path[i-1] ? 'M' : 'L') + path[i].join(' ');
-    }
-    byId('trail').setAttribute('d', d);
+  function traceRenderer(media, svg, tailSamples = 75) {
+    const trail = svg.querySelector('.trail');
+    const circles = svg.querySelectorAll('circle');
+    let lastPath, lastPoint;
+    return name => {
+      const path = clips[name].path;
+      const idx = Math.min(Math.floor(media.currentTime * 15), path.length - 1);
+      if (path === lastPath && idx === lastPoint) return;
+      lastPath = path;
+      lastPoint = idx;
+      const point = path[idx];
+      for (const circle of circles) {
+        circle.setAttribute('visibility', point ? 'visible' : 'hidden');
+        if (point) {
+          circle.setAttribute('cx', point[0]);
+          circle.setAttribute('cy', point[1]);
+        }
+      }
+      const start = name === 'maze' ? 0 : Math.max(0, idx - tailSamples);
+      let d = '';
+      for (let i = start; i <= idx; i++) {
+        if (path[i]) d += (i === start || !path[i-1] ? 'M' : 'L') + path[i].join(' ');
+      }
+      trail.setAttribute('d', d);
+    };
   }
 
   // A static host without byte ranges can play MP4 but cannot seek within it.
@@ -110,7 +117,7 @@
     }
   }
 
-  function bindControls(video, frameBox) {
+  function bindControls(video, frameBox, paintOverlay) {
     const controls = frameBox.querySelector('.controls');
     const [toggle, elapsed, scrub, duration, speed, full] = controls.children;
     let rate = 0;
@@ -124,7 +131,7 @@
       scrub.value = video.currentTime;
       scrub.style.setProperty('--position', (length ? video.currentTime / length * 100 : 0) + '%');
       scrub.setAttribute('aria-valuetext', clock(video.currentTime) + ' of ' + clock(length));
-      if (frameBox === player) paintSource();
+      paintOverlay?.();
     }
 
     function tick() {
@@ -205,19 +212,28 @@
 
   const template = player.querySelector('.controls');
   for (const media of document.querySelectorAll('figure:not(.showcase) video')) {
-    const container = document.createElement('div');
-    container.className = 'film';
+    const balance = media.closest('.balance-film');
+    const container = balance || document.createElement('div');
+    if (!balance) {
+      container.className = 'film';
+      media.before(container);
+      container.append(media);
+    }
     const controls = template.cloneNode(true);
     controls.querySelector('#sound').remove();
     for (const child of controls.children) {
       child.className = child.id;
       child.removeAttribute('id');
     }
-    media.before(container);
-    container.append(media, controls);
-    bindControls(media, container);
+    container.append(controls);
+    if (balance && typeof clips !== 'undefined') {
+      const drawBalance = traceRenderer(media, balance.querySelector('.overlay'), 23);
+      bindControls(media, container, () => drawBalance('balance'));
+    } else {
+      bindControls(media, container);
+    }
   }
-  const { paint, play } = bindControls(video, player);
+  const { paint, play } = bindControls(video, player, paintSource);
   sound.onclick = () => { video.muted = !video.muted; };
   video.addEventListener('volumechange', () => {
     sound.title = video.muted ? 'Unmute recording' : 'Mute recording';
@@ -247,7 +263,6 @@
     video.setAttribute('aria-label', wide
       ? 'Simulated maze, then the real robot on the left and simulation on the right'
       : 'Two physical YAM arms, overhead view. ' + notes[name]);
-    lastPoint = -1;
     paint();
   }
 

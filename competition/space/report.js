@@ -67,7 +67,7 @@ function initReport() {
     const [, sft, unguarded, guarded] = stages;
     const passes = n => Math.abs(n) + (Math.abs(n) === 1 ? ' pass' : ' passes');
     const compare = n => n === 0 ? 'kept the same score' : (n < 0 ? 'lost ' : 'added ') + passes(n);
-    $('#metric-name').textContent = metrics[metric][0] + ' · Training progression';
+    $('#metric-name').textContent = metrics[metric][0];
     $('#headline').textContent = 'SFT ' + compare(sft.change);
     $('#explanation').textContent = 'Both rejection fine-tuning (RFT) runs started from the same supervised checkpoint. '
       + 'Unguarded RFT ' + compare(unguarded.change) + '. Guarded RFT with White Circle (WC) '
@@ -99,8 +99,7 @@ function initReport() {
     buttons.forEach(button => button.ariaPressed = String(button.dataset.metric === metric));
     renderProgression(scores, total);
     const tag = split.value === 'unseen' ? 'unseen tasks' : 'training tasks';
-    $('#sample').textContent = tasks.length + ' ' + tag + (best ? ' × 1 selection' : ' × 3 attempts') +
-      ' × 8 hidden worlds per checkpoint';
+    $('#sample').textContent = tasks.length + ' ' + tag + ' · ' + total + ' simulated worlds per checkpoint';
     $('#task-count').textContent = tasks.length;
     $('#heat-label').textContent = 'Figure 3 · ' + metrics[metric][0] + ' · ' + tag;
     units.forEach(button => button.ariaPressed = String(button.dataset.unit === unit));

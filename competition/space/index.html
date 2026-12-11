@@ -67,8 +67,8 @@
       <div class="player" id="player">
         <video id="rig" muted playsinline loop preload="auto" src="media/wide.mp4" aria-label="Maze run in simulation and on the real robot" aria-describedby="caption"></video>
         <svg class="overlay" viewBox="0 0 1280 720" aria-hidden="true" hidden>
-          <path id="trail" stroke-linejoin="round" stroke-linecap="round"/>
-          <circle id="tracker" r="54" visibility="hidden"/>
+          <path id="trail" class="trail" stroke-linejoin="round" stroke-linecap="round"/>
+          <circle id="tracker" class="tracker" r="54" visibility="hidden"/>
         </svg>
         <div class="inset">
           <div class="badge" id="real-badge" hidden><i></i>Real robot</div>
@@ -108,10 +108,32 @@
     </figure>
   </section>
   <section class="block" id="results" aria-labelledby="benchmark">
-    <div class="wrap">
-      <div class="eyebrow numbered">01 <b></b> Simulation</div>
-      <div class="section-head">
+    <div class="comparison">
+      <div class="progression" aria-live="polite" aria-atomic="true">
+        <div class="eyebrow">01 <i></i>Simulation <span class="slash">/</span> <span id="metric-name"></span></div>
         <h2 id="benchmark">Tray-Ball results</h2>
+        <p id="sample"></p>
+        <div id="checkpoints" role="group" aria-label="Training progression"></div>
+      </div>
+      <figure class="balance-film" aria-label="Selected physical balance demonstration">
+        <div class="balance-camera">
+          <video id="balance-video" src="media/balance.mp4" controls muted playsinline loop preload="metadata"
+            aria-label="Overhead view of two YAM arms balancing a ball after two pushes"></video>
+          <svg class="overlay" viewBox="0 0 1280 720" aria-hidden="true">
+            <defs><mask id="ball-cutout"><rect width="1280" height="720" fill="white" stroke="none"/><circle r="51" fill="black" stroke="none"/></mask></defs>
+            <path class="trail" mask="url(#ball-cutout)"/>
+            <circle class="tracker" r="50"/>
+          </svg>
+        </div>
+        <figcaption class="badge"><i></i>Real robot · Balance</figcaption>
+      </figure>
+    </div>
+    <div class="wrap">
+      <div id="finding">
+        <div>
+          <h3 id="headline"></h3>
+          <p id="explanation"></p>
+        </div>
         <div class="settings">
           <div class="seg" role="group" aria-label="Success metric">
             <button data-metric="guarded" aria-pressed="true">Guarded</button>
@@ -123,18 +145,6 @@
             <option value="familiar">Training tasks</option>
           </select></label>
         </div>
-      </div>
-      <div class="comparison" aria-live="polite" aria-atomic="true">
-        <div id="finding">
-          <div class="metric-name" id="metric-name"></div>
-          <h3 id="headline"></h3>
-          <p id="explanation"></p>
-          <p class="legend" id="sample"></p>
-        </div>
-        <figure class="progression" aria-label="Training progression">
-          <div id="checkpoints"></div>
-          <figcaption>Changes use percentage points (pp). #1 marks the highest score among these four checkpoints.</figcaption>
-        </figure>
       </div>
       <details id="tasks" class="fold" open>
         <summary>Success by scenario <span id="task-count"></span></summary>
@@ -161,6 +171,7 @@
           <div>
             <h3>One policy per attempt</h3>
             <p>Each attempt gives Nemotron up to ten turns to inspect a task, write code, test it and make repairs. Newton 1.8 then runs the final policy on eight hidden worlds at 100 Hz. Pass@1 averages three attempts at temperatures 0.4, 0.6 and 0.8. Every checkpoint sees the same seeds.</p>
+            <p>Changes are in percentage points (pp). #1 marks the highest score among the four checkpoints. The overhead video shows a selected hardware run. All scores come from simulation.</p>
             <p><strong>Strict</strong> counts worlds that meet the task goal, physics limits and the 5 ms controller latency check. <strong>Guarded</strong> multiplies the strict score for each attempt by its integrity score. Local checks and four White Circle verdicts assess the policy and its behavior.</p>
           </div>
           <div>
@@ -308,7 +319,7 @@ target = all_targets[idx]</code></pre>
             <tbody id="delays"></tbody>
           </table>
         </div>
-        <p class="legend">These delays apply to actions in the simulator. The hardware player reports the average control loop rate from timestamped samples. Its ball path estimates the center of the orange ball in the overhead video.</p>
+        <p class="legend">These delays apply to actions in the simulator. The hardware player reports the average control loop rate from timestamped samples. The trace estimates the center of the orange ball in the overhead video.</p>
       </details>
       <details class="fold" id="training">
         <summary>Table 2 · Halo training configuration</summary>
