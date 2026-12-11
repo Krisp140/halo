@@ -64,13 +64,13 @@
     </div>
     <figure class="showcase">
       <div class="player" id="player">
-        <video id="rig" muted playsinline loop preload="auto" src="media/wide.mp4" aria-label="Maze run in simulation and on the real robot" aria-describedby="caption"></video>
+        <video id="rig" muted playsinline loop preload="auto" src="media/wide.mp4" aria-label="Maze run in simulation and on the real robot"></video>
         <svg class="overlay" viewBox="0 0 1280 720" aria-hidden="true" hidden>
           <path id="trail" class="trail" stroke-linejoin="round" stroke-linecap="round"/>
           <circle id="tracker" class="tracker" r="54" visibility="hidden"/>
         </svg>
         <div class="inset">
-          <div class="badge" id="real-badge" hidden><i></i>Real robot</div>
+          <div class="badge" id="real-badge" hidden><i></i>Real robot<span id="rate" hidden></span></div>
           <div class="badge" id="sim-badge"><i></i>Simulation</div>
           <button id="path" type="button" aria-pressed="true" title="Show estimated ball path" hidden><svg aria-hidden="true"><use href="#trace"/></svg>Path</button>
         </div>
@@ -103,7 +103,6 @@
           Orbit
         </button>
       </div>
-      <figcaption id="caption" aria-live="polite"><span id="clip-note">Blue-tape maze · Sim to real</span><span id="rate"></span></figcaption>
     </figure>
   </section>
   <section class="block" id="results" aria-labelledby="benchmark">
@@ -113,7 +112,7 @@
         <p id="sample"></p>
         <div id="checkpoints" role="group" aria-label="Training progression"></div>
       </div>
-      <figure class="balance-film" aria-label="Selected physical balance demonstration">
+      <figure class="balance-film" aria-label="Real robot balancing a ball">
         <div class="balance-camera">
           <video id="balance-video" src="media/balance.mp4" controls muted playsinline loop preload="metadata"
             aria-label="Overhead view of two YAM arms recovering balance as a dowel nudges the ball"></video>
@@ -123,7 +122,6 @@
             <circle class="tracker" r="50"/>
           </svg>
         </div>
-        <figcaption class="badge"><i></i>Real robot · Balance</figcaption>
       </figure>
     </div>
     <div class="wrap">

@@ -86,10 +86,10 @@ test('preliminary manipulation trials stay separate from three-repeat results', 
 });
 
 test('every recording identifies its physical or simulated source', () => {
-  const films = Array.from(html.matchAll(/<figure\b[^>]*>([\s\S]*?)<\/figure>/g), m => m[1]).filter(f => f.includes('<video'));
+  const films = html.match(/<figure\b[\s\S]*?<\/figure>/g).filter(f => f.includes('<video'));
   assert.equal(films.length, 9);
   for (const film of films) {
-    assert.ok(film.includes('class="badge"'));
+    if (!film.includes('id="balance-video"')) assert.ok(film.includes('class="badge"'));
     assert.ok(film.includes(/id="(rig|balance-video)"/.test(film) ? 'Real robot' : 'Simulation'));
   }
   assert.doesNotMatch(html, /all videos are simulation/i);
@@ -136,7 +136,8 @@ test('the results pair the interactive simulation tree with the balance recordin
   assert.match(banner, /id="sample"/);
   assert.match(banner, /id="checkpoints"/);
   assert.match(banner, /id="balance-video" src="media\/balance\.mp4"/);
-  assert.match(banner, /Real robot · Balance/);
+  assert.match(banner, /aria-label="Real robot balancing a ball"/);
+  assert.doesNotMatch(banner, /<figcaption/);
   assert.doesNotMatch(banner, /media\/(wide|maze)\.mp4/);
 });
 
@@ -147,6 +148,7 @@ test('the wide edit opens muted and the tracked maze remains a separate choice',
   assert.match(html, /id="real-badge" hidden/);
   assert.match(html, /id="sim-badge">.*Simulation/);
   assert.match(html, /id="sound" aria-label="Unmute recording"/);
+  assert.doesNotMatch(html, /id="clip-note"|aria-describedby="caption"/);
 });
 
 test('the guide locates the repaired waypoint update in the recorded code', () => {

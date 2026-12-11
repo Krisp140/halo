@@ -27,7 +27,7 @@ svg.small{width:15px;height:15px}
 .skip:focus{top:10px}
 .wrap{width:min(89%,1340px);margin:auto}
 header{border-bottom:1px solid var(--line)}
-.bar,.brand,nav,.author,.actions,.primary,.secondary,.eyebrow,.section-head,.settings,.seg,figcaption,.tabs,.tabs button,.controls,.controls button,.inset,.inset>*,.notes,.text-action,summary,footer .wrap,footer a{display:flex;align-items:center}
+.bar,.brand,nav,.author,.actions,.primary,.secondary,.eyebrow,.section-head,.settings,.seg,.tabs,.tabs button,.controls,.controls button,.inset,.inset>*,.notes,.text-action,summary,footer .wrap,footer a{display:flex;align-items:center}
 .bar{height:77px;justify-content:space-between}
 .brand{gap:10px;font-size:21px;font-weight:660;letter-spacing:-.05em}
 nav{gap:clamp(24px,3.2vw,54px);font-size:14px;color:var(--body);font-weight:480}
@@ -88,8 +88,7 @@ h1 span{color:var(--accent)}
 .tabs button[aria-pressed=true],.tabs button:hover{color:var(--white)}
 .tabs button[aria-pressed=true] svg{color:var(--accent)}
 .tabs button[aria-pressed=true]:after{content:"";position:absolute;bottom:-1px;width:100%;height:2px;background:var(--accent)}
-figcaption{font:12px/1.4 var(--mono);color:var(--muted);letter-spacing:0;justify-content:space-between;gap:10px;margin-top:13px}
-figcaption span+span{white-space:nowrap}
+#rate{color:#c6c9cd;text-transform:none;letter-spacing:0}
 .block{border-top:1px solid var(--line);padding:clamp(48px,4.7vw,76px) 0 clamp(60px,6vw,100px)}
 .numbered{color:var(--accent);margin-bottom:13px}
 .section-head,.notes,summary,footer .wrap{justify-content:space-between}
@@ -115,8 +114,6 @@ option{background:var(--panel)}
 .balance-film:before{content:"";position:absolute;inset:0;z-index:1;pointer-events:none;background:
   linear-gradient(90deg,var(--bg) 32%,#0b0c0ec9 40%,#0b0c0e7d 46%,transparent 55%),
   linear-gradient(0deg,#090a0bc9,transparent 14%,transparent 88%,#08090b55)}
-.balance-film .badge{position:absolute;z-index:1;top:2.5cqw;right:2.7cqw;margin:0;padding:.65em .95em;gap:.8em;
-  font-size:clamp(11px,1cqw,15px);letter-spacing:.065em;color:white;background:#0b0c0edb;border:1px solid #ffffff2a;border-radius:5px}
 .balance-film .controls{left:54%;right:2%;z-index:1;background:none;padding:0 0 1.5cqw}
 .balance-film:fullscreen,.balance-film.theater{background:black;z-index:10}
 .balance-film.theater{position:fixed}
@@ -187,7 +184,6 @@ option{background:var(--panel)}
 @media(max-width:480px){
   .checkpoint:nth-child(n+3) .score{flex-direction:column;align-items:center;gap:1px}
   .checkpoint:nth-child(n+3) .stage-name{display:grid;place-items:center;min-height:34px;text-wrap:balance}
-  .balance-film .badge{font-size:10px}
 }
 .legend,.notes{margin-top:20px;font-size:13px;color:var(--muted);line-height:1.65}
 .fold{border-top:1px solid var(--line)}
@@ -280,7 +276,6 @@ footer svg{transform:rotate(180deg)}
   .tabs button{font-size:13px;gap:7px;height:42px}
   .showcase .tabs button{gap:5px;font-size:12px;white-space:nowrap}
   .showcase .tabs svg{width:15px;height:15px}
-  figcaption{font-size:11px}
   .primary,.secondary{font-size:14px;min-height:44px;padding:0 16px;gap:10px}
   .notes{align-items:start;flex-direction:column}
   summary{font-size:15px}

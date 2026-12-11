@@ -11,11 +11,11 @@
   const simBadge = byId('sim-badge');
   const tabs = document.querySelectorAll('[data-clip]');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
-  const notes = {
-    wide: 'Blue-tape maze · Sim to real',
-    maze: 'Blue-tape maze · Selected run',
-    balance: 'Balance recovery · Selected run',
-    orbit: 'Counterclockwise orbit · Ball exits at the end',
+  const descriptions = {
+    wide: 'Simulated maze, then the real robot on the left and simulation on the right',
+    maze: 'Overhead view of two YAM arms guiding a ball through the blue-tape maze',
+    balance: 'Overhead view of two YAM arms recovering balance as a dowel nudges the ball',
+    orbit: 'Overhead view of a ball orbiting counterclockwise before leaving the tray',
   };
   const rates = [1, 1.5, 2, 0.5];
   const players = new Map();
@@ -253,16 +253,15 @@
       if (shouldPlay) play();
     }
     tabs.forEach(tab => tab.ariaPressed = String(tab.dataset.clip === name));
-    byId('clip-note').textContent = notes[name];
     const wide = name === 'wide';
     sound.hidden = !wide;
     trace.hidden = wide;
     overlay.toggleAttribute('hidden', wide || trace.ariaPressed !== 'true');
-    byId('rate').textContent = wide ? '1080p' : clips[name].hz.toFixed(2) + ' Hz';
-    byId('rate').title = wide ? 'Wide view' : 'Mean control rate · ' + clips[name].run;
-    video.setAttribute('aria-label', wide
-      ? 'Simulated maze, then the real robot on the left and simulation on the right'
-      : 'Two physical YAM arms, overhead view. ' + notes[name]);
+    const rate = byId('rate');
+    rate.hidden = wide;
+    rate.textContent = wide ? '' : clips[name].hz.toFixed(2) + ' Hz';
+    rate.title = wide ? '' : 'Mean control rate · ' + clips[name].run;
+    video.setAttribute('aria-label', descriptions[name]);
     paint();
   }
 
