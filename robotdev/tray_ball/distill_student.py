@@ -903,6 +903,28 @@ def collect_teacher_episodes(
                             goal=new_goal,
                             metadata=new_meta,
                         )
+                    elif sp.metadata.get("maze_spatial_carrot"):
+                        # 40% standstill (v=0) spawns at random arc-lengths along the entire maze polyline
+                        # so the student learns crisp ~7-9 deg breakaway tilts from a dead stop everywhere!
+                        if float(rng.random()) < 0.40:
+                            from robotdev.tray_ball.real_maze import (
+                                REAL_MAZE_TOTAL_LENGTH_M,
+                                compute_maze_spatial_carrot,
+                                sample_maze_polyline,
+                            )
+
+                            s_spawn = float(rng.uniform(0.02, max(0.05, REAL_MAZE_TOTAL_LENGTH_M - 0.035)))
+                            sx, sy = sample_maze_polyline(s_spawn)
+                            sx += float(rng.uniform(-0.001, 0.001))
+                            sy += float(rng.uniform(-0.001, 0.001))
+                            cx, cy = compute_maze_spatial_carrot((sx, sy))
+                            new_goal = dict(sp.goal)
+                            new_goal["waypoints"] = [[cx, cy]]
+                            rand_specs[wi] = replace(
+                                sp,
+                                balls=(replace(sp.balls[0], local_xy=(sx, sy), init_vel_xy=(0.0, 0.0)),),
+                                goal=new_goal,
+                            )
                     elif len(sp.obstacles) == 0 and float(rng.random()) < 0.55:
                         bx = float(rng.uniform(-0.075, 0.075))
                         by = float(rng.uniform(-0.095, 0.095))
@@ -1176,9 +1198,13 @@ class TrayChunkDataset(Dataset):
         self.dr = dr or TrayBallDRConfig(enabled=False)
         self.obs_delay_lead_steps = max(0, int(obs_delay_lead_steps))
         self.indices: list[tuple[int, int]] = []
-        # Oversample active-motion & high-velocity recovery ticks so live pokes & velocity damping get sharp gradients
+        # Oversample active-motion & high-velocity recovery ticks so live pokes & velocity damping get sharp gradients.
+        # Only use origin-distance `pos_mag` oversampling on center-goal tasks (otherwise off-center maze goals
+        # would blindly 4x-duplicate idle parked frames at the goal!).
         q_all = np.concatenate([ep.q12_target for ep in episodes], axis=0)
         q_med = np.median(q_all, axis=0)
+        end_r = [float(np.hypot(ep.ball_aux[-1, 0], ep.ball_aux[-1, 1])) / 10.0 for ep in episodes]
+        use_origin_pos_oversample = float(np.median(end_r)) < 0.045
         for ep_i, ep in enumerate(episodes):
             t_len = len(ep.proprio)
             for t in range(self.obs_delay_lead_steps, t_len):
@@ -1186,12 +1212,13 @@ class TrayChunkDataset(Dataset):
                 tilt_mag = float(np.max(np.abs(ep.q12_target[t] - q_med)))
                 dq_mag = float(np.max(np.abs(ep.q12_target[t] - ep.q12_curr[t])))
                 vel_mag = float(np.hypot(ep.ball_aux[t, 2], ep.ball_aux[t, 3])) / 6.0
-                pos_mag = float(np.hypot(ep.ball_aux[t, 0], ep.ball_aux[t, 1])) / 10.0
+                pos_mag = (float(np.hypot(ep.ball_aux[t, 0], ep.ball_aux[t, 1])) / 10.0) if use_origin_pos_oversample else 0.0
                 if tilt_mag > 0.030 or dq_mag > 0.008 or vel_mag > 0.025 or pos_mag > 0.025:
                     self.indices.append((ep_i, t))
                 if vel_mag > 0.060 or pos_mag > 0.055:
                     self.indices.append((ep_i, t))
-                    self.indices.append((ep_i, t))
+                    if use_origin_pos_oversample:
+                        self.indices.append((ep_i, t))
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -1501,7 +1528,7 @@ def evaluate_vision_student(
                             orbit_speeds.append(b_spd)
                 else:
                     ever_dropped = True
-                tgt = obs_list[0]["goal"].get("target_xy")
+                tgt = env.world_specs[0].goal.get("target_xy") if env.world_specs[0].metadata.get("maze_spatial_carrot") else obs_list[0]["goal"].get("target_xy")
                 tol = float(obs_list[0]["goal"].get("target_radius_m", 0.030))
                 if tgt is not None:
                     bl = bo["local_pos"]
@@ -2420,7 +2447,7 @@ def run_tray_ball_distillation(
             bc_student,
             teacher_code,
             dag_seeds,
-            dr=dr_cfg,
+            dr=eval_dr_cfg,
             gripper_mode=gripper_mode,
             prop_spec=prop,
             device=device,

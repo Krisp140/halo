@@ -1207,6 +1207,7 @@ def _get_extra_real_rig_scenario(name: str) -> TrayScenarioSpec | None:
             REAL_MAZE_SAFETY_LIMITS,
             build_real_blue_tape_maze,
             eval_real_blue_tape_maze,
+            hook_real_blue_tape_maze,
         )
 
         return TrayScenarioSpec(
@@ -1215,7 +1216,7 @@ def _get_extra_real_rig_scenario(name: str) -> TrayScenarioSpec | None:
             split="real_to_sim",
             control_hz=50.0,
             substeps=10,
-            episode_seconds=14.0,
+            episode_seconds=16.0,
             latency_cap_ms=5.0,
             safety_limits=REAL_MAZE_SAFETY_LIMITS,
             description=(
@@ -1226,10 +1227,11 @@ def _get_extra_real_rig_scenario(name: str) -> TrayScenarioSpec | None:
             ),
             obs_schema_summary=(
                 "left/right YAM obs; objects['ball'] (local_pos, local_vel, on_tray), objects['tray']; "
-                "goal={start_xy, target_xy, target_radius_m, waypoints (11 ordered centerline [x, y] turns from start to goal)}"
+                "goal={start_xy, target_xy (continuous spatial carrot), target_radius_m, waypoints ([target_xy])}"
             ),
             build_specs=build_real_blue_tape_maze,
             evaluator=eval_real_blue_tape_maze,
+            step_hook=hook_real_blue_tape_maze,
             reference_policy=REFERENCE_PD_BALANCER_POLICY,
         )
     return None

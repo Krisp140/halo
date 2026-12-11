@@ -450,15 +450,22 @@ def test_v5_arm_spacing_camera_override_and_bright_tray_dr(tmp_path) -> None:
 
 
 def test_real_blue_tape_maze_asset_and_clearance() -> None:
-    """Verify real-to-sim 14x11 blue-tape wooden maze asset has positive clearance for 42.7 mm ball & keeps Stage A untouched."""
+    """Verify real-to-sim 14x11 blue-tape wooden maze asset, clearance, and Markovian spatial-carrot hook."""
     from robotdev.agent.tools import resolve_task
     from robotdev.tray_ball.real_maze import (
         REAL_MAZE_ALL_SHAPES,
         REAL_MAZE_BLUE_TAPES,
+        REAL_MAZE_CARROT_LEAD_BOTTOM_M,
+        REAL_MAZE_CARROT_LEAD_NOMINAL_M,
+        REAL_MAZE_GOAL_XY,
+        REAL_MAZE_POLYLINE,
         REAL_MAZE_PROP_SPEC,
         REAL_MAZE_START_XY,
         REAL_MAZE_WALLS,
         REAL_MAZE_WAYPOINTS,
+        compute_maze_spatial_carrot,
+        hook_real_blue_tape_maze,
+        project_ball_to_maze_polyline,
     )
 
     # Stage A registry stays strictly 18 scenarios
@@ -468,6 +475,7 @@ def test_real_blue_tape_maze_asset_and_clearance() -> None:
     # Extra real-to-sim scenario resolves cleanly through both get_tray_scenario and resolve_task
     sc = resolve_task("real_blue_tape_maze")
     assert sc.name == "real_blue_tape_maze"
+    assert sc.step_hook is hook_real_blue_tape_maze
     specs = sc.build_specs([1, 2])
     assert len(specs) == 2
     assert len(REAL_MAZE_WALLS) == 10
@@ -476,6 +484,11 @@ def test_real_blue_tape_maze_asset_and_clearance() -> None:
     assert all(t.visual_only is True for t in REAL_MAZE_BLUE_TAPES)
     assert specs[0].obstacles == REAL_MAZE_ALL_SHAPES
     assert abs(REAL_MAZE_PROP_SPEC.arm_spacing_m - 0.5904) < 1e-9
+    assert specs[0].metadata.get("maze_spatial_carrot") is True
+
+    # Bottom hairpin centerline sits at x = -0.106 m (>= 3.3 cm margin above rimless -0.1397 m bottom edge)
+    assert REAL_MAZE_POLYLINE[3][0] >= -0.1065
+    assert REAL_MAZE_POLYLINE[4][0] >= -0.1065
 
     # Every waypoint centerline segment has strictly positive clearance for a 42.7 mm golf ball (r=21.35 mm)
     pts = [REAL_MAZE_START_XY] + list(REAL_MAZE_WAYPOINTS)
@@ -491,3 +504,45 @@ def test_real_blue_tape_maze_asset_and_clearance() -> None:
                 dy = max(0.0, abs(p[1] - cy) - hy)
                 clear = float(np.hypot(dx, dy)) - 0.02135
                 assert clear > 0.0, f"Wall {w.name} intrudes into segment {i} (clear={clear*1000:.2f} mm)"
+
+    # Corridor-aware projection never cuts through walls (Col 1 vs Col 2 across w_col1_div)
+    _, seg_col1, _ = project_ball_to_maze_polyline((0.0, 0.095))
+    _, seg_col2, _ = project_ball_to_maze_polyline((0.0, 0.075))
+    assert seg_col1 == 0, f"Expected Col 1 (seg 0), got seg {seg_col1}"
+    assert seg_col2 == 2, f"Expected Col 2 (seg 2), got seg {seg_col2}"
+
+    # Spatial carrot maintains ~6 cm nominal lead in Col 1, gentler ~4.2 cm lead approaching bottom hairpin,
+    # and decays smoothly to 0 at the final goal blue tape
+    c_col1 = compute_maze_spatial_carrot((-0.050, 0.114))
+    assert abs(float(np.hypot(c_col1[0] - (-0.050), c_col1[1] - 0.114)) - REAL_MAZE_CARROT_LEAD_NOMINAL_M) < 1e-4
+
+    # Anti-wall-pin guard: approaching a 90-deg corner before clearing the dowel tip keeps 0 sideways pull
+    c_col1_tip = compute_maze_spatial_carrot((0.030, 0.114))
+    assert abs(c_col1_tip[1] - 0.114) < 1e-6 and c_col1_tip[0] > 0.085
+    c_baffle_tip = compute_maze_spatial_carrot((-0.072, -0.102))
+    assert abs(c_baffle_tip[1] - (-0.102)) < 1e-6 and c_baffle_tip[0] > -0.015
+
+    c_brake = compute_maze_spatial_carrot((-0.020, 0.055))
+    assert abs(float(np.hypot(c_brake[0] - (-0.020), c_brake[1] - 0.055)) - REAL_MAZE_CARROT_LEAD_BOTTOM_M) < 1e-4
+
+    c_goal = compute_maze_spatial_carrot(REAL_MAZE_GOAL_XY)
+    assert np.allclose(c_goal, REAL_MAZE_GOAL_XY, atol=1e-6)
+
+    # hook_real_blue_tape_maze updates both target_xy and 1-element waypoints list (zero hidden waypoint_idx state)
+    class _DummyEnv:
+        def __init__(self) -> None:
+            self._dynamic_goals: list[dict] = [{"target_xy": [0.0, 0.0], "waypoints": []}]
+
+        def set_world_goal_target_xy(self, w: int, xy: tuple[float, float]) -> None:
+            self._dynamic_goals[w]["target_xy"] = [float(xy[0]), float(xy[1])]
+
+    dummy = _DummyEnv()
+    hook_real_blue_tape_maze(
+        dummy,  # type: ignore[arg-type]
+        0,
+        0.0,
+        [{"objects": {"ball": {"local_pos": [-0.050, 0.114, 0.025]}}}],
+        {},
+    )
+    assert np.allclose(dummy._dynamic_goals[0]["target_xy"], c_col1, atol=1e-6)
+    assert dummy._dynamic_goals[0]["waypoints"] == [dummy._dynamic_goals[0]["target_xy"]]
