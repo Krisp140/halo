@@ -13,11 +13,12 @@ The Maze and Balance tabs show the overhead recordings with ball tracking.
 The original plan below describes the earlier manipulation experiments.
 
 To rebuild the Space, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
+The maze sequence uses the physical camera from `Maze-Run-Wide.mp4` and the 3D render from `Maze-Run-Grip-Fixed-Wide.mp4` in Downloads, followed by the full Newton run from the data directory.
 The import script reads the original comparison videos, posters and site data from the sibling Space served on port 8731.
 It matches the four selected transcripts to the local evaluation archive by scenario, run and repeat.
 
 ```bash
-node competition/prepare_space.mjs /data/halo-robotdev
+node competition/prepare_space.mjs /data/halo-robotdev "$HOME/Downloads"
 ffmpeg -i "$HOME/Downloads/Maze-Run-Grip-Fixed-Wide.mp4" -map 0:v:0 -map 0:a:0 -map_metadata -1 \
   -c:v libx264 -preset medium -threads 6 -crf 20 -maxrate 4400k -bufsize 4800k -g 30 \
   -pix_fmt yuv420p -c:a copy -movflags +faststart -y competition/space/media/wide.mp4

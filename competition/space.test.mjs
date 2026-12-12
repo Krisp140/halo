@@ -103,6 +103,11 @@ test('the maze comparison identifies simulation scores and links back to the phy
   const maze = html.slice(html.indexOf('id="vision"'), html.indexOf('id="delays"'));
   assert.deepEqual([...maze.matchAll(/<figure id="([^"]+)"/g)].map(m => m[1]), ['student_maze']);
   assert.doesNotMatch(maze, /class="tabs"/);
+  assert.deepEqual([...maze.matchAll(/data-start="([\d.]+)"[^>]*>([^<]+)</g)].map(m => m.slice(1)), [
+    ['0', 'Real maze'], ['2', '3D replica'], ['4.5', 'Simulated solve'],
+  ]);
+  assert.match(maze, /data-start="0" aria-current="step"/);
+  assert.match(maze, /poster="media\/maze-start\.jpg" src="media\/sim\.mp4/);
   assert.match(maze, /Maze validation in simulation/);
   assert.match(maze, /6\/24[\s\S]*24\/24[\s\S]*After DAgger/);
   assert.match(maze, /id="watch-maze" href="#player"/);
@@ -121,7 +126,11 @@ test('every recording identifies its physical or simulated source', () => {
   assert.equal(films.length, 8);
   for (const film of films) {
     if (!film.includes('id="balance-video"')) assert.ok(film.includes('class="badge"'));
-    assert.ok(film.includes(/id="(rig|balance-video)"/.test(film) ? 'Real robot' : 'Simulation'));
+    if (film.includes('id="student_maze"')) {
+      assert.equal(film.match(/<button class="badge" data-start=/g).length, 3);
+    } else {
+      assert.ok(film.includes(/id="(rig|balance-video)"/.test(film) ? 'Real robot' : 'Simulation'));
+    }
   }
   assert.doesNotMatch(html, /all videos are simulation/i);
 });

@@ -1,4 +1,4 @@
-// node competition/prepare_space.mjs /data/halo-robotdev
+// node competition/prepare_space.mjs /data/halo-robotdev "$HOME/Downloads"
 // Requires FFmpeg and unzip. Only the derived media and public counts enter the Space.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -6,7 +6,9 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-if (!process.argv[2]) throw Error('Usage: node competition/prepare_space.mjs <robotdev data directory>');
+if (!process.argv[2] || !process.argv[3]) {
+  throw Error('Usage: node competition/prepare_space.mjs <data directory> <maze video directory or --scores-only>');
+}
 const root = resolve(process.argv[2]);
 const space = fileURLToPath(new URL('space/', import.meta.url));
 const media = join(space, 'media');
@@ -123,8 +125,24 @@ if (!process.argv.includes('--scores-only')) {
     console.log(name, clips[name].hz, 'Hz', clips[name].path.filter(Boolean).length, 'detections');
   }
   writeFileSync(join(media, 'tracks.js'), 'const clips = ' + JSON.stringify(clips) + ';\n');
-  // Crop the title strip in the frames because some browsers ignore H.264 crop offsets.
-  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', join(root, maze, 'real_maze_v2_vision_student_80ms_1x.mp4'),
-    '-map', '0:v:0', '-vf', 'crop=iw:ih-44:0:44', '-c:v', 'libx264', '-threads', '6', '-crf', '15',
-    '-pix_fmt', 'yuv420p', '-movflags', '+faststart', join(media, 'sim.mp4')]);
+  buildMazeSequence(process.argv[3]);
+}
+
+function buildMazeSequence(footage) {
+  // The first shot uses the physical camera on the left. The Newton run keeps all 800 frames.
+  const filters = [
+    '[0:v]trim=duration=2,crop=888:460:0:330,scale=960:496:flags=lanczos,setsar=1,fps=50,setpts=PTS-STARTPTS[real]',
+    '[1:v]trim=duration=2.5,scale=960:540:flags=lanczos,crop=960:496:0:22,setsar=1,fps=50,setpts=PTS-STARTPTS[model]',
+    '[2:v]crop=iw:ih-44:0:44,setsar=1,setpts=PTS-STARTPTS[solve]',
+    '[real][model][solve]concat=n=3:v=1:a=0[out]',
+  ];
+  const video = join(media, 'sim.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', join(footage, 'Maze-Run-Wide.mp4'),
+    '-i', join(footage, 'Maze-Run-Grip-Fixed-Wide.mp4'),
+    '-i', join(root, maze, 'real_maze_v2_vision_student_80ms_1x.mp4'),
+    '-filter_complex_threads', '4', '-filter_complex', filters.join(';'), '-map', '[out]',
+    '-an', '-map_metadata', '-1', '-c:v', 'libx264', '-threads', '6', '-crf', '15',
+    '-pix_fmt', 'yuv420p', '-movflags', '+faststart', video]);
+  assert.ok(statSync(video).size < 10_000_000);
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', video, '-frames:v', '1', '-q:v', '3', join(media, 'maze-start.jpg')]);
 }

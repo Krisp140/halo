@@ -276,9 +276,17 @@
       </div>
       <div class="replays" id="maze-player">
         <figure id="student_maze">
-          <div class="film-label"><span class="badge"><i></i>Simulation</span>Maze replica · 50 Hz · 80 ms delay · Seed 750000</div>
           <div class="maze-demo">
-            <video controls playsinline muted preload="metadata" src="media/sim.mp4" aria-label="Vision student steering the ball through the simulated blue-tape maze"></video>
+            <div>
+              <div class="maze-chapters" role="group" aria-label="Jump to a stage of the maze video">
+                <button class="badge" data-start="0" aria-current="step">Real maze</button>
+                <span aria-hidden="true">→</span>
+                <button class="badge" data-start="2">3D replica</button>
+                <span aria-hidden="true">→</span>
+                <button class="badge" data-start="4.5">Simulated solve</button>
+              </div>
+              <video controls playsinline muted preload="metadata" poster="media/maze-start.jpg" src="media/sim.mp4?v=sequence" aria-label="The physical maze, its 3D replica, then the vision student solving the maze in Newton"></video>
+            </div>
             <div class="maze-result">
               <div class="metric-name">Maze validation in simulation</div>
               <div class="headline-scores">
@@ -289,7 +297,7 @@
               <p>The student learned from 180 simulated demonstrations. In one round of <strong>DAgger</strong>, the student and teacher shared control of the tray. The teacher showed how to correct the tilt as the ball drifted. We added 36 recovery segments to training.</p>
             </div>
           </div>
-          <figcaption>Back on the physical rig, the vision model controls both YAM arms at 50 Hz using only overhead camera frames and joint measurements. The inset shows its camera view in simulation. <a id="watch-maze" href="#player">Watch the real maze run ↑</a></figcaption>
+          <figcaption>The simulated solve uses an 80 ms action delay and seed 750000. The inset shows the camera view. Back on the physical rig, the vision model controls both YAM arms at 50 Hz using only overhead images and joint measurements. <a id="watch-maze" href="#player">Watch the real maze run ↑</a></figcaption>
         </figure>
       </div>
       <details class="fold">

@@ -209,6 +209,20 @@
     return { paint, play };
   }
 
+  function bindChapters(media, chapters) {
+    let current;
+    for (const button of chapters) {
+      button.onclick = () => { media.currentTime = Number(button.dataset.start); };
+    }
+    return () => {
+      const next = chapters.findLast(button => media.currentTime >= Number(button.dataset.start));
+      if (next === current) return;
+      current?.removeAttribute('aria-current');
+      next.setAttribute('aria-current', 'step');
+      current = next;
+    };
+  }
+
   const template = player.querySelector('.controls');
   for (const media of document.querySelectorAll('figure:not(.showcase) video')) {
     const balance = media.closest('.balance-film');
@@ -225,7 +239,10 @@
       child.removeAttribute('id');
     }
     container.append(controls);
-    if (balance && typeof clips !== 'undefined') {
+    const chapters = [...media.closest('figure').querySelectorAll('[data-start]')];
+    if (chapters.length) {
+      bindControls(media, container, bindChapters(media, chapters));
+    } else if (balance && typeof clips !== 'undefined') {
       const drawBalance = traceRenderer(media, balance.querySelector('.overlay'), 23);
       bindControls(media, container, () => drawBalance('balance'));
     } else {

@@ -384,8 +384,13 @@ footer svg{transform:rotate(180deg)}
 #reel_heldout_grid video{aspect-ratio:1920/720}
 .replays figcaption{display:block;margin:0;padding:17px 21px;font:14px/1.65 Inter,Arial,sans-serif;color:var(--body);letter-spacing:-.01em;text-wrap:pretty}
 .replays figcaption a{color:var(--accent);white-space:nowrap}
-/* Match the height of the side-by-side recordings as visitors switch tabs. */
-.maze-demo{display:grid;grid-template-columns:calc(100% * 960 / 496 * 540 / 1924) 1fr;align-items:center}
+.maze-demo{display:grid;grid-template-columns:54% 1fr;align-items:center}
+.maze-chapters{display:flex;align-items:center;justify-content:space-evenly;color:var(--muted);border-bottom:1px solid var(--line)}
+.maze-chapters .badge{flex:1 0 auto;position:relative;min-height:50px;font-size:14px;font-weight:500;text-transform:none;outline-offset:-3px}
+.maze-chapters .badge:hover{color:var(--white)}
+.maze-chapters .badge[aria-current]{color:#83c3ff}
+.maze-chapters .badge:first-child[aria-current]{color:var(--accent)}
+.maze-chapters .badge[aria-current]:after{content:"";position:absolute;bottom:-1px;inset-inline:8%;height:2px;background:currentColor}
 .maze-demo video{aspect-ratio:960/496}
 .maze-demo .film{min-width:0}
 .maze-result{padding:clamp(20px,3vw,46px)}
@@ -488,6 +493,7 @@ footer svg{transform:rotate(180deg)}
   .replays .tabs button{line-height:1.25;gap:6px;padding:0 6px;text-wrap:balance;min-height:55px}
   .replays .tabs svg{display:none}
   #method-player .tabs button{font-size:12px;min-height:62px;line-height:1.3}
+  .maze-chapters .badge{font-size:clamp(11px,3.2vw,13px);min-height:44px}
   .maze-result{padding-inline:13px}
   .maze-result p{font-size:13px}
   .film-label{font-size:11px;gap:9px;padding:11px}
