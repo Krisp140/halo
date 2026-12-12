@@ -120,7 +120,8 @@ test('the repair video leads directly to the interactive episode', () => {
   const comparison = html.slice(html.indexOf('<section class="block" id="method"'), html.indexOf('<section id="viewer"'));
   assert.equal(comparison.match(/<video /g).length, 1);
   assert.match(comparison, /<figure id="debug_attempt1_vs_attempt2">/);
-  assert.match(comparison, /src="media\/debug_attempt1_vs_attempt2\.mp4"/);
+  assert.match(comparison, /src="media\/debug_attempt1_vs_attempt2\.mp4\?v=4s"/);
+  assert.match(comparison, /poster="media\/debug_attempt1_vs_attempt2\.jpg\?v=4s"/);
   assert.match(comparison, /href="#viewer"/);
   assert.doesNotMatch(comparison, /<pre|class="terminal"|class="tabs"|rate_2hz/);
 });

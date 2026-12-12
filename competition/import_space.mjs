@@ -1,5 +1,6 @@
 // Merge the comparison recordings and selected run data from the earlier static Space.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,8 +118,17 @@ for (const [name, dataset, dir] of [['evidence', evidence, space], ['transcripts
   writeFileSync(join(dir, name + '.js'), 'const ' + name + ' = ' + content + ';\n');
 }
 
+// The repaired controller reaches the target within four seconds. Keep the original playback speed.
+const repair = 'debug_attempt1_vs_attempt2';
+const video = join(media, repair + '.mp4');
+execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', join(source, 'media', repair + '.mp4'),
+  '-t', '4', '-an', '-c:v', 'libx264', '-threads', '6', '-crf', '15', '-pix_fmt', 'yuv420p',
+  '-movflags', '+faststart', video]);
+execFileSync('ffmpeg', ['-v', 'error', '-y', '-ss', '3.9', '-i', video,
+  '-frames:v', '1', '-q:v', '4', join(media, repair + '.jpg')]);
+
 for (const clip of [
-  'hero_base_vs_trained', 'debug_attempt1_vs_attempt2',
+  'hero_base_vs_trained',
   'reel_heldout_grid', 'student_double_poke_teacher_vs_student', 'student_center_drop_base_vs_rft_wc',
 ]) {
   for (const ext of ['mp4', 'jpg']) {
