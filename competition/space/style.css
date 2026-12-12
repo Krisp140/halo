@@ -377,11 +377,19 @@ footer svg{transform:rotate(180deg)}
 .replays .tabs{margin:0}
 .replays .tabs button{min-height:48px}
 .replays .tabs svg{width:14px;height:14px}
+/* Reserve the tallest label and caption without giving inactive videos a viewport. */
+@supports (grid-template-rows:subgrid){
+  [data-playlist]:not(:fullscreen,.theater){display:grid;grid-template-columns:minmax(0,1fr)}
+  [data-playlist]:not(:fullscreen,.theater) figure{display:grid;grid-area:2/1/span 3;grid-template-rows:subgrid}
+  [data-playlist] figure[hidden]{visibility:hidden}
+  [data-playlist] figure[hidden] .film{display:none}
+  [data-playlist] figcaption{grid-row:3}
+}
 .film-label{gap:14px;color:var(--body);padding:13px 19px;font:12px/1.5 var(--mono);letter-spacing:0}
 .film-label .badge{gap:8px;font-size:11px;letter-spacing:.065em;color:#d8eaff;border:1px solid #385370;background:#172536;border-radius:5px;padding:4px 9px}
 .film-label .badge i{background:#73bbff}
 .replays video{display:block;width:100%;height:auto;background:black;aspect-ratio:1924/540}
-#reel_heldout_grid video{aspect-ratio:1920/720}
+#reel_heldout_grid video,#hero_base_vs_trained video{aspect-ratio:1920/720;object-fit:contain}
 .replays figcaption{display:block;margin:0;padding:17px 21px;font:14px/1.65 Inter,Arial,sans-serif;color:var(--body);letter-spacing:-.01em;text-wrap:pretty}
 .replays figcaption a{color:var(--accent);white-space:nowrap}
 .maze-demo{display:grid;grid-template-columns:54% 1fr;align-items:center}
@@ -390,9 +398,14 @@ footer svg{transform:rotate(180deg)}
 .maze-chapters .badge:hover{color:var(--white)}
 .maze-chapters .badge[aria-current]{color:#83c3ff}
 .maze-chapters .badge:first-child[aria-current]{color:var(--accent)}
-.maze-chapters .badge[aria-current]:after{content:"";position:absolute;bottom:-1px;inset-inline:8%;height:2px;background:currentColor}
-.maze-demo video{aspect-ratio:960/496}
-.maze-demo .film{min-width:0}
+.maze-chapters .badge:after{content:"";position:absolute;bottom:-1px;inset-inline:8%;height:2px;background:currentColor;opacity:0}
+.maze-chapters .badge[aria-current]:after{opacity:1}
+@media(prefers-reduced-motion:no-preference){
+  .maze-chapters .badge:after{transition:opacity .28s}
+}
+.maze-demo video{aspect-ratio:8/5}
+:where(.maze-demo) .film{position:relative;min-width:0}
+.maze-demo .film canvas{position:absolute;inset:0 0 auto;width:100%;height:auto;pointer-events:none}
 .maze-result{padding:clamp(20px,3vw,46px)}
 .maze-result p{margin-top:18px;color:var(--body);font-size:15px;line-height:1.6;text-wrap:pretty}
 .maze-result .headline-scores{margin-top:14px}
@@ -536,9 +549,12 @@ footer svg{transform:rotate(180deg)}
 .film video{display:block;width:100%;cursor:pointer}
 .film .controls{position:static;background:#0e0f12;padding:6px 12px}
 
-.film:fullscreen,.film.theater{background:black;display:flex;flex-direction:column;justify-content:center}
-.film:fullscreen video,.film.theater video{object-fit:contain;min-height:0;flex:1}
-.film.theater{position:fixed;inset:0;z-index:20}
+[data-playlist]:is(:fullscreen,.theater){margin:0;border:0;border-radius:0;background:black}
+[data-playlist]:is(:fullscreen,.theater) :is(.tabs,.film-label,figcaption){display:none}
+[data-playlist]:is(:fullscreen,.theater) :is(figure,.film){height:100%}
+.film:is(:fullscreen,.theater),[data-playlist]:is(:fullscreen,.theater) .film{background:black;display:flex;flex-direction:column;justify-content:center}
+.film:is(:fullscreen,.theater) video,[data-playlist]:is(:fullscreen,.theater) video{object-fit:contain;min-height:0;flex:1}
+.film.theater,[data-playlist].theater{position:fixed;inset:0;z-index:20}
 .text-table td,.text-table th{white-space:normal}
 @media(max-width:680px){
   .film .controls{padding:3px 8px}

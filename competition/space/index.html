@@ -188,7 +188,7 @@
           </div>
         </div>
       </details>
-      <div class="replays">
+      <div class="replays" data-playlist>
         <div class="tabs" role="group" aria-label="Tray-Ball results">
           <button aria-controls="reel_heldout_grid" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>Six unseen tasks</button>
           <button aria-controls="hero_base_vs_trained" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Base vs. SFT</button>
@@ -223,7 +223,7 @@
     <div class="wrap">
       <h2 id="method-title">How the robot learns</h2>
       <p class="subcopy">For supervised fine-tuning (SFT), we turned 77 traces from Nemotron 3 Super, Nemotron 3 Ultra and DeepSeek V4 Pro into 338 examples of writing, testing and repairing robot controllers. We then used the controllers Nemotron wrote to teach smaller vision models.</p>
-      <div class="replays" id="method-player">
+      <div class="replays" id="method-player" data-playlist>
         <div class="tabs" role="group" aria-label="Controller and student comparisons">
           <button aria-controls="debug_attempt1_vs_attempt2" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>Before and after repair</button>
           <button aria-controls="student_double_poke_teacher_vs_student" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Teacher vs. student</button>
@@ -261,7 +261,7 @@
                   <button id="prev-turn" aria-label="Previous turn">←</button>
                   <button id="play-episode"><svg aria-hidden="true"><use href="#play"/></svg><span>Play</span></button>
                   <button id="next-turn" aria-label="Next turn">→</button>
-                  <button id="episode-speed" aria-label="Replay speed, 1 times">1×</button>
+                  <button id="episode-speed" aria-label="Replay speed, 2 times">2×</button>
                 </div>
               </div>
               <div id="episode-progress" aria-hidden="true"></div>
@@ -279,13 +279,13 @@
           <div class="maze-demo">
             <div>
               <div class="maze-chapters" role="group" aria-label="Jump to a stage of the maze video">
-                <button class="badge" data-start="0" aria-current="step">Real maze</button>
+                <button class="badge" data-start="0" data-return="21.25" aria-current="step">Real maze</button>
                 <span aria-hidden="true">→</span>
-                <button class="badge" data-start="2">3D replica</button>
+                <button class="badge" data-start="2" data-cue="2.9">3D replica</button>
                 <span aria-hidden="true">→</span>
                 <button class="badge" data-start="4.5">Simulated solve</button>
               </div>
-              <video controls playsinline muted preload="metadata" poster="media/maze-start.jpg" src="media/sim.mp4?v=sequence" aria-label="The physical maze, its 3D replica, then the vision student solving the maze in Newton"></video>
+              <video controls playsinline muted preload="metadata" poster="media/maze-start.jpg?v=overhead" src="media/sim.mp4?v=overhead" aria-label="Overhead view of the real maze becoming a 3D replica, then the vision student solving it in Newton"></video>
             </div>
             <div class="maze-result">
               <div class="metric-name">Maze validation in simulation</div>
@@ -297,7 +297,7 @@
               <p>The student learned from 180 simulated demonstrations. In one round of <strong>DAgger</strong>, the student and teacher shared control of the tray. The teacher showed how to correct the tilt as the ball drifted. We added 36 recovery segments to training.</p>
             </div>
           </div>
-          <figcaption>The simulated solve uses an 80 ms action delay and seed 750000. The inset shows the camera view. Back on the physical rig, the vision model controls both YAM arms at 50 Hz using only overhead images and joint measurements. <a id="watch-maze" href="#player">Watch the real maze run ↑</a></figcaption>
+          <figcaption>The overhead replay shows the student solving the maze in Newton with an 80 ms action delay (seed 750000). On the physical rig, the vision model controls both YAM arms at 50 Hz using only overhead images and joint measurements. <a id="watch-maze" href="#player">Watch the real maze run ↑</a></figcaption>
         </figure>
       </div>
       <details class="fold">
@@ -413,6 +413,7 @@
               <tr><th>Base model</th><td><code>nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</code></td><td>Starting weights and baseline</td></tr>
               <tr><th>Halo</th><td>1.3.0 · <code>e4048dd7</code> · <code>halo:hopper-1.3.0</code> and <code>halo:vllm-0.32.0</code></td><td>Training and model serving</td></tr>
               <tr><th>Newton and Warp</th><td>Newton 1.8.0 with SolverSteel, Warp 1.20.0, Python 3.12</td><td>Simulation and rendering</td></tr>
+              <tr><th>Blender</th><td>4.5.6 LTS · Cycles</td><td>Overhead render of the maze replay using poses recorded in Newton</td></tr>
               <tr><th>YAM</th><td>MuJoCo Menagerie <code>i2rt_yam</code>, MIT, unpinned. Rig experiments use the i2rt <code>yam_linear_4310.xml</code> model.</td><td>Two-arm simulation and rig geometry</td></tr>
               <tr><th>Franka FR3</th><td>Newton <code>franka_emika_panda</code> · <code>fr3_franka_hand.urdf</code></td><td>First manipulation benchmark</td></tr>
               <tr><th>Tray-Ball teachers</th><td><code>nvidia/nemotron-3-super-120b-a12b</code> (72), <code>nvidia/Nemotron-3-Ultra-550b-a55b</code> (36), <code>deepseek-ai/DeepSeek-V4-Pro-0813</code> (6)</td><td>114 teacher episodes</td></tr>

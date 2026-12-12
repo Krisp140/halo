@@ -106,8 +106,10 @@ test('the maze comparison identifies simulation scores and links back to the phy
   assert.deepEqual([...maze.matchAll(/data-start="([\d.]+)"[^>]*>([^<]+)</g)].map(m => m.slice(1)), [
     ['0', 'Real maze'], ['2', '3D replica'], ['4.5', 'Simulated solve'],
   ]);
-  assert.match(maze, /data-start="0" aria-current="step"/);
-  assert.match(maze, /poster="media\/maze-start\.jpg" src="media\/sim\.mp4/);
+  assert.match(maze, /data-start="0" data-return="21\.25" aria-current="step"/);
+  assert.match(maze, /data-start="2" data-cue="2\.9">3D replica/);
+  assert.match(maze, /poster="media\/maze-start\.jpg\?v=overhead" src="media\/sim\.mp4\?v=overhead"/);
+  assert.doesNotMatch(maze, /inset/i);
   assert.match(maze, /Maze validation in simulation/);
   assert.match(maze, /6\/24[\s\S]*24\/24[\s\S]*After DAgger/);
   assert.match(maze, /id="watch-maze" href="#player"/);
@@ -194,6 +196,21 @@ test('the wide edit opens muted and the tracked maze remains a separate choice',
   assert.match(html, /id="sim-badge">.*Simulation/);
   assert.match(html, /id="sound" aria-label="Unmute recording"/);
   assert.doesNotMatch(html, /id="clip-note"|aria-describedby="caption"/);
+});
+
+test('only the results and learning comparisons advance as playlists', () => {
+  const groups = [...html.matchAll(/<div class="replays"[^>]* data-playlist>\s*<div class="tabs"[^>]*>(.*?)<\/div>/gs)];
+  assert.equal(html.match(/\bdata-playlist\b/g).length, 2);
+  assert.deepEqual(groups.map(group => [...group[1].matchAll(/aria-controls="([^"]+)"/g)].map(m => m[1])), [
+    ['reel_heldout_grid', 'hero_base_vs_trained'],
+    ['debug_attempt1_vs_attempt2', 'student_double_poke_teacher_vs_student', 'student_center_drop_base_vs_rft_wc'],
+  ]);
+  assert.match(html, /<video id="rig"[^>]* loop /);
+});
+
+test('the episode viewer opens at double speed independently of the videos', () => {
+  assert.match(html, /id="episode-speed" aria-label="Replay speed, 2 times">2×<\/button>/);
+  assert.match(html, /id="speed"[^>]*>1×<\/button>/);
 });
 
 test('the guide locates the repaired waypoint update in the recorded code', () => {

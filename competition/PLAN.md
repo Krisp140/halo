@@ -12,13 +12,15 @@ The [Robot-Dev Space](space/README.md) opens with a wide comparison of the simul
 The Maze and Balance tabs show the overhead recordings with ball tracking.
 The original plan below describes the earlier manipulation experiments.
 
-To rebuild the Space, run these commands from the repository root with Node.js, FFmpeg and unzip installed.
-The maze sequence uses the physical camera from `Maze-Run-Wide.mp4` and the 3D render from `Maze-Run-Grip-Fixed-Wide.mp4` in Downloads, followed by the full Newton run from the data directory.
+To rebuild the Space, run these commands from the repository root with Node.js, FFmpeg, ffprobe and unzip installed.
+The overhead sequence in `out/robot-dev-maze-sequence.mp4` aligns the opening frame of D435 run `20261211_111647` with a Blender render of the vision student's Newton replay (seed 750000, 80 ms action delay).
+The scan takes 4.5 seconds, the full simulation runs for 16 seconds at 50 Hz and a 1.5-second transition returns to the opening frame.
+The separate production archive `out/robot-dev-maze-source.zip` contains the recorded poses, geometry, physical frame and scripts for rendering the sequence again.
 The import script reads the original comparison videos, posters and site data from the sibling Space served on port 8731.
 It matches the four selected transcripts to the local evaluation archive by scenario, run and repeat.
 
 ```bash
-node competition/prepare_space.mjs /data/halo-robotdev "$HOME/Downloads"
+node competition/prepare_space.mjs /data/halo-robotdev out/robot-dev-maze-sequence.mp4
 ffmpeg -i "$HOME/Downloads/Maze-Run-Grip-Fixed-Wide.mp4" -map 0:v:0 -map 0:a:0 -map_metadata -1 \
   -c:v libx264 -preset medium -threads 6 -crf 20 -maxrate 4400k -bufsize 4800k -g 30 \
   -pix_fmt yuv420p -c:a copy -movflags +faststart -y competition/space/media/wide.mp4

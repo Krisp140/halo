@@ -1,13 +1,13 @@
-// node competition/prepare_space.mjs /data/halo-robotdev "$HOME/Downloads"
-// Requires FFmpeg and unzip. Only the derived media and public counts enter the Space.
+// node competition/prepare_space.mjs /data/halo-robotdev out/robot-dev-maze-sequence.mp4
+// Requires FFmpeg, ffprobe and unzip. Only the derived media and public counts enter the Space.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 if (!process.argv[2] || !process.argv[3]) {
-  throw Error('Usage: node competition/prepare_space.mjs <data directory> <maze video directory or --scores-only>');
+  throw Error('Usage: node competition/prepare_space.mjs <data directory> <overhead maze video or --scores-only>');
 }
 const root = resolve(process.argv[2]);
 const space = fileURLToPath(new URL('space/', import.meta.url));
@@ -109,6 +109,7 @@ results.sweep = Object.entries(read(maze + 'delay_sweep.json').sweep).map(([cond
 const json = JSON.stringify(results, null, 2).replace(/\[[\d\s.,]+\]/g, array => JSON.stringify(JSON.parse(array)));
 writeFileSync(join(space, 'results.js'), 'const results = ' + json + ';\n');
 if (!process.argv.includes('--scores-only')) {
+  importMazeSequence(process.argv[3]);
   const clips = {};
   const runs = join(root, 'tmp/real_rig_runs');
   for (const [name, id] of Object.entries({
@@ -125,24 +126,16 @@ if (!process.argv.includes('--scores-only')) {
     console.log(name, clips[name].hz, 'Hz', clips[name].path.filter(Boolean).length, 'detections');
   }
   writeFileSync(join(media, 'tracks.js'), 'const clips = ' + JSON.stringify(clips) + ';\n');
-  buildMazeSequence(process.argv[3]);
 }
 
-function buildMazeSequence(footage) {
-  // The first shot uses the physical camera on the left. The Newton run keeps all 800 frames.
-  const filters = [
-    '[0:v]trim=duration=2,crop=888:460:0:330,scale=960:496:flags=lanczos,setsar=1,fps=50,setpts=PTS-STARTPTS[real]',
-    '[1:v]trim=duration=2.5,scale=960:540:flags=lanczos,crop=960:496:0:22,setsar=1,fps=50,setpts=PTS-STARTPTS[model]',
-    '[2:v]crop=iw:ih-44:0:44,setsar=1,setpts=PTS-STARTPTS[solve]',
-    '[real][model][solve]concat=n=3:v=1:a=0[out]',
-  ];
+function importMazeSequence(source) {
+  // Match the chapter times to the scan, 800 Newton frames and the return to the physical tray.
+  const { streams: [clip] } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+    '-show_entries', 'stream=width,height,avg_frame_rate,nb_frames', '-of', 'json', source]));
+  assert.deepEqual([clip.width, clip.height, clip.avg_frame_rate, Number(clip.nb_frames)],
+    [1152, 720, '50/1', 225 + 800 + 75], 'Expected the 22-second overhead maze sequence');
+  assert.ok(statSync(source).size < 10_000_000);
   const video = join(media, 'sim.mp4');
-  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', join(footage, 'Maze-Run-Wide.mp4'),
-    '-i', join(footage, 'Maze-Run-Grip-Fixed-Wide.mp4'),
-    '-i', join(root, maze, 'real_maze_v2_vision_student_80ms_1x.mp4'),
-    '-filter_complex_threads', '4', '-filter_complex', filters.join(';'), '-map', '[out]',
-    '-an', '-map_metadata', '-1', '-c:v', 'libx264', '-threads', '6', '-crf', '15',
-    '-pix_fmt', 'yuv420p', '-movflags', '+faststart', video]);
-  assert.ok(statSync(video).size < 10_000_000);
+  copyFileSync(source, video);
   execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', video, '-frames:v', '1', '-q:v', '3', join(media, 'maze-start.jpg')]);
 }

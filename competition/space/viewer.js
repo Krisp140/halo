@@ -21,7 +21,7 @@
   const playButton = $('#play-episode');
   const progress = $('#episode-progress');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
-  const speeds = [1, 1.5, 2, 0.5];
+  const speeds = [2, 0.5, 1, 1.5];
   let speed = 0;
   let visible = false;
   let requested = false;
@@ -201,6 +201,7 @@
     panel.classList.toggle('running', running);
     if (ended) return;
     timer.playbackRate = speeds[speed];
+    for (const animation of panel.getAnimations({ subtree: true })) animation.playbackRate = speeds[speed];
     if (running) timer.play();
     else timer.pause();
   }

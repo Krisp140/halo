@@ -118,6 +118,8 @@
 
   function bindControls(video, frameBox, paintOverlay) {
     const controls = frameBox.querySelector('.controls');
+    const playlist = video.closest('[data-playlist]');
+    const screen = playlist || frameBox;
     const [toggle, elapsed, scrub, duration, speed, full] = controls.children;
     let rate = 0;
     let frame;
@@ -159,7 +161,7 @@
     const state = { play, pausedByUser: false };
     players.set(video, state);
     video.controls = false;
-    video.loop = true;
+    video.loop = !playlist;
     observer.observe(video);
     video.addEventListener('error', unavailable);
     video.addEventListener('play', () => {
@@ -194,28 +196,53 @@
     };
     full.onclick = async () => {
       if (document.fullscreenElement) return document.exitFullscreen();
-      if (document.fullscreenEnabled) return frameBox.requestFullscreen();
+      if (document.fullscreenEnabled) return screen.requestFullscreen();
       if (video.webkitEnterFullscreen) return video.webkitEnterFullscreen();
-      frameBox.classList.toggle('theater');
-      full.setAttribute('aria-label', frameBox.classList.contains('theater') ? 'Exit full screen' : 'Full screen');
+      screen.classList.toggle('theater');
+      full.setAttribute('aria-label', screen.classList.contains('theater') ? 'Exit full screen' : 'Full screen');
     };
     document.addEventListener('fullscreenchange', () => {
-      full.setAttribute('aria-label', document.fullscreenElement === frameBox ? 'Exit full screen' : 'Full screen');
+      full.setAttribute('aria-label', document.fullscreenElement === screen ? 'Exit full screen' : 'Full screen');
     });
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && frameBox.classList.contains('theater')) full.click();
+      if (e.key === 'Escape' && screen.classList.contains('theater')) full.click();
     });
     playback();
     return { paint, play };
   }
 
   function bindChapters(media, chapters) {
-    let current;
+    const first = chapters[0];
+    const returnTime = Number(first.dataset.return);
+    let current = first;
+    // Hold the previous frame while seeking so chapter clicks also dissolve in place.
+    const still = document.createElement('canvas');
+    still.setAttribute('aria-hidden', 'true');
+    let fade;
+    media.addEventListener('seeked', () => {
+      if (!still.isConnected || fade) return;
+      fade = still.animate({ opacity: [1, 0] }, { duration: 360, easing: 'ease-in-out' });
+      fade.onfinish = () => {
+        still.remove();
+        fade = null;
+      };
+    });
     for (const button of chapters) {
-      button.onclick = () => { media.currentTime = Number(button.dataset.start); };
+      button.onclick = () => {
+        const time = Number(button.dataset.cue ?? button.dataset.start);
+        if (media.currentTime === time) return;
+        if (!motion.matches && media.readyState >= 2 && !still.isConnected) {
+          still.width = media.videoWidth;
+          still.height = media.videoHeight;
+          still.getContext('2d').drawImage(media, 0, 0);
+          media.after(still);
+        }
+        media.currentTime = time;
+      };
     }
     return () => {
-      const next = chapters.findLast(button => media.currentTime >= Number(button.dataset.start));
+      const time = media.currentTime;
+      const next = time >= returnTime ? first : chapters.findLast(button => time >= Number(button.dataset.start));
       if (next === current) return;
       current?.removeAttribute('aria-current');
       next.setAttribute('aria-current', 'step');
@@ -281,17 +308,28 @@
     paint();
   }
 
-  for (const group of document.querySelectorAll('.replays')) {
-    const choices = group.querySelectorAll('button[aria-controls]');
-    for (const button of choices) {
-      button.onclick = () => {
-        for (const option of choices) {
-          const figure = byId(option.getAttribute('aria-controls'));
-          option.ariaPressed = String(option === button);
-          figure.hidden = option !== button;
-          if (figure.hidden) figure.querySelector('video').pause();
-        }
-      };
+  for (const group of document.querySelectorAll('[data-playlist]')) {
+    const items = [...group.querySelectorAll('button[aria-controls]')].map(button => {
+      const figure = byId(button.getAttribute('aria-controls'));
+      return { button, figure, media: figure.querySelector('video') };
+    });
+    function show(selected) {
+      for (const item of items) {
+        item.button.ariaPressed = String(item === selected);
+        item.figure.hidden = item !== selected;
+        if (item.figure.hidden) item.media.pause();
+      }
+      followViewport();
+    }
+    for (const [index, item] of items.entries()) {
+      item.button.onclick = () => show(item);
+      item.media.addEventListener('ended', () => {
+        if (item.media !== active || motion.matches || document.hidden || players.get(item.media).pausedByUser) return;
+        const next = items[(index + 1) % items.length];
+        next.media.currentTime = 0;
+        players.get(next.media).pausedByUser = false;
+        show(next);
+      });
     }
   }
   trace.onclick = () => {
