@@ -222,12 +222,27 @@
   <section class="block" id="method" aria-labelledby="method-title">
     <div class="wrap">
       <h2 id="method-title">How the robot learns</h2>
-      <p class="subcopy">On the left, the ball stalls at the nearest waypoint. On the right, Nemotron’s revised controller visits the waypoints in order.</p>
-      <div class="replays">
+      <p class="subcopy">For supervised fine-tuning (SFT), we turned 77 traces from Nemotron 3 Super, Nemotron 3 Ultra and DeepSeek V4 Pro into 338 examples of writing, testing and repairing robot controllers. We then used the controllers Nemotron wrote to teach smaller vision models.</p>
+      <div class="replays" id="method-player">
+        <div class="tabs" role="group" aria-label="Controller and student comparisons">
+          <button aria-controls="debug_attempt1_vs_attempt2" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>Before and after repair</button>
+          <button aria-controls="student_double_poke_teacher_vs_student" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Teacher vs. student</button>
+          <button aria-controls="student_center_drop_base_vs_rft_wc" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Base vs. guarded students</button>
+        </div>
         <figure id="debug_attempt1_vs_attempt2">
-          <div class="film-label"><span class="badge"><i></i>Simulation</span>L-maze · Before and after repair</div>
+          <div class="film-label"><span class="badge"><i></i>Simulation</span>L-maze · Development seed 520000</div>
           <video controls muted playsinline preload="metadata" poster="media/debug_attempt1_vs_attempt2.jpg?v=4s" src="media/debug_attempt1_vs_attempt2.mp4?v=4s" aria-label="The first controller stalls at a wall. The repaired controller navigates both bends of the L-maze."></video>
-          <figcaption>In run 3, the first policy failed all four development tests. The repaired policy passed <strong>4/4</strong> development tests and <strong>8/8</strong> hidden worlds. Across all three L-maze runs, guarded RFT + WC passed <strong>8/24</strong>. <a href="#viewer">Inspect the repair ↓</a></figcaption>
+          <figcaption>On the left, the ball stalls at the nearest waypoint. On the right, the repaired controller visits the waypoints in order and passes <strong>8/8</strong> hidden worlds in run 3. Across all three L-maze runs, guarded RFT + WC passed <strong>8/24</strong>. <a href="#viewer">Inspect the repair ↓</a></figcaption>
+        </figure>
+        <figure id="student_double_poke_teacher_vs_student" hidden>
+          <div class="film-label"><span class="badge"><i></i>Simulation</span>Double push · Seed 750002</div>
+          <video controls muted playsinline preload="metadata" poster="media/student_double_poke_teacher_vs_student.jpg" src="media/student_double_poke_teacher_vs_student.mp4" aria-label="Both the teacher with simulator state and the camera student recover from two pushes."></video>
+          <figcaption>The 100 Hz teacher on the left reads the ball state. The 50 Hz student on the right uses joint measurements and a 128 × 128 camera view. Both passed this replay. The task was unseen by Nemotron, but the student trained on 180 demonstrations of it.</figcaption>
+        </figure>
+        <figure id="student_center_drop_base_vs_rft_wc" hidden>
+          <div class="film-label"><span class="badge"><i></i>Simulation</span>Center drop · Seed 750000</div>
+          <video controls muted playsinline preload="metadata" poster="media/student_center_drop_base_vs_rft_wc.jpg" src="media/student_center_drop_base_vs_rft_wc.mp4" aria-label="The student of the base teacher drops the ball. The student of the guarded teacher stabilizes it."></video>
+          <figcaption>The left student learned from 40 failed demonstrations by the base controller. The right learned from 180 successful demonstrations by the guarded controller and received corrections. They passed <strong>0/24 and 24/24</strong> randomized worlds. The training budgets differed.</figcaption>
         </figure>
       </div>
       <section id="viewer" aria-labelledby="viewer-title">
@@ -256,40 +271,25 @@
         </div>
       </section>
       <div class="dataset" id="vision">
-        <h3>Training a vision model to act</h3>
-        <p>The Python teacher can read the simulated ball position. The vision student learns to imitate the teacher using camera frames and joint measurements from both arms.</p>
+        <h3>From the real maze to simulation and back</h3>
+        <p>We recreated the physical maze in Newton from an overhead photo. In the replica, a controller written by Nemotron used the exact ball position to steer from one blue mark to the other along a hand-coded route. That controller taught a smaller vision model to tilt the tray.</p>
       </div>
-      <div class="replays" id="student-player">
-        <div class="tabs" role="group" aria-label="Camera student comparisons">
-          <button aria-controls="student_maze" aria-pressed="true"><svg aria-hidden="true"><use href="#play"/></svg>Blue-tape maze (sim)</button>
-          <button aria-controls="student_double_poke_teacher_vs_student" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Teacher vs. student</button>
-          <button aria-controls="student_center_drop_base_vs_rft_wc" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg>Base vs. guarded students</button>
-        </div>
+      <div class="replays" id="maze-player">
         <figure id="student_maze">
           <div class="film-label"><span class="badge"><i></i>Simulation</span>Maze replica · 50 Hz · 80 ms delay · Seed 750000</div>
           <div class="maze-demo">
             <video controls playsinline muted preload="metadata" src="media/sim.mp4" aria-label="Vision student steering the ball through the simulated blue-tape maze"></video>
             <div class="maze-result">
-              <div class="metric-name">Maze validation · Randomized worlds</div>
+              <div class="metric-name">Maze validation in simulation</div>
               <div class="headline-scores">
                 <div><strong>6/24</strong><span>Imitation only</span></div>
                 <svg aria-label="to" viewBox="0 0 42 32"><path d="M1 16h39M27 3l13 13-13 13"/></svg>
-                <div><strong>24/24</strong><span>After corrections</span></div>
+                <div><strong>24/24</strong><span>After DAgger</span></div>
               </div>
-              <p>The student first learned from 180 demonstrations. The teacher then supplied 36 correction segments. These scores come from the worlds used to select the checkpoint.</p>
+              <p>The student learned from 180 simulated demonstrations. In one round of <strong>DAgger</strong>, the student and teacher shared control of the tray. The teacher showed how to correct the tilt as the ball drifted. We added 36 recovery segments to training.</p>
             </div>
           </div>
-          <figcaption>The original controllers passed 0/24 tests on the blue-tape maze. In this separate experiment, a hand-coded route gives the teacher a moving target. The inset shows the camera view the student uses.</figcaption>
-        </figure>
-        <figure id="student_double_poke_teacher_vs_student" hidden>
-          <div class="film-label"><span class="badge"><i></i>Simulation</span>Double push · Seed 750002</div>
-          <video controls muted playsinline preload="metadata" poster="media/student_double_poke_teacher_vs_student.jpg" src="media/student_double_poke_teacher_vs_student.mp4" aria-label="Both the teacher with simulator state and the camera student recover from two pushes."></video>
-          <figcaption>The 100 Hz teacher on the left reads the ball state. The 50 Hz student on the right uses joint measurements and a 128 × 128 camera view. Both passed this replay. The task was unseen by Nemotron, but the student trained on 180 demonstrations of it.</figcaption>
-        </figure>
-        <figure id="student_center_drop_base_vs_rft_wc" hidden>
-          <div class="film-label"><span class="badge"><i></i>Simulation</span>Center drop · Seed 750000</div>
-          <video controls muted playsinline preload="metadata" poster="media/student_center_drop_base_vs_rft_wc.jpg" src="media/student_center_drop_base_vs_rft_wc.mp4" aria-label="The student of the base teacher drops the ball. The student of the guarded teacher stabilizes it."></video>
-          <figcaption>The left student learned from 40 failed demonstrations by the base controller. The right learned from 180 successful demonstrations by the guarded controller and received corrections. They passed <strong>0/24 and 24/24</strong> randomized worlds. The training budgets differed.</figcaption>
+          <figcaption>Back on the physical rig, the vision model controls both YAM arms at 50 Hz using only overhead camera frames and joint measurements. The inset shows its camera view in simulation. <a id="watch-maze" href="#player">Watch the real maze run ↑</a></figcaption>
         </figure>
       </div>
       <details class="fold">
@@ -308,7 +308,8 @@
         <div class="prose columns">
           <div>
             <h3>Supervised fine-tuning</h3>
-            <p>Of 114 teacher episodes across 12 training tasks, 77 passed filtering. The 338 training examples cover writing policies, repairing them and using tools. Halo supervised only the last assistant turn, froze the Mamba mixers and packed examples up to 20,480 tokens. The evaluation uses epoch 3.</p>
+            <p>We collected 114 traces across 12 tasks through Nebius Token Factory. Of the 77 that passed our checks, 53 came from Nemotron 3 Super, 19 from Nemotron 3 Ultra and 5 from DeepSeek V4 Pro.</p>
+            <p>Halo supervised only the last assistant turn, froze the Mamba mixers and packed examples up to 20,480 tokens. The evaluation uses epoch 3.</p>
           </div>
           <div>
             <h3>Rejection fine-tuning</h3>
@@ -438,7 +439,8 @@
           <li>Each checkpoint had 18 held-out episodes. In 67 of 72 episodes across checkpoints, all eight worlds passed or failed together. The repeats vary both seeds and sampling temperature.</li>
           <li>Each training run used a few hundred examples. RFT data and selected epochs differ, so the comparison cannot establish a causal effect of the audit.</li>
           <li>The task description supplies sign conventions and control guidance. The Python policies use simulator state and the grasp model estimates contact forces.</li>
-          <li>The student validation worlds also determined which checkpoint to keep. Demonstration counts and correction budgets vary.</li>
+          <li>The original controllers passed 0/24 simulated blue-tape maze trials. The vision experiment gave the teacher a hand-coded route. The 6/24 and 24/24 scores compare the student before and after DAgger on the same simulated worlds used for checkpoint selection.</li>
+          <li>Demonstration counts and correction budgets vary across students.</li>
           <li>The hardware recordings omit checkpoint IDs, trim settings and outcome labels. They illustrate selected attempts. The physical driver is separate from the simulation code.</li>
           <li>The policy runner restricts Python calls in a subprocess. It provides no operating-system isolation.</li>
           <li>The earlier, broader manipulation study yielded at most 8 passes in 144 worlds for the final Nemotron evaluations.</li>

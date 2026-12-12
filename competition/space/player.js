@@ -284,6 +284,13 @@
   };
   if (typeof clips === 'undefined') {
     tabs.forEach(tab => tab.disabled = tab.dataset.clip !== 'wide');
+    byId('watch-maze').hidden = true;
+  } else {
+    byId('watch-maze').onclick = event => {
+      event.preventDefault();
+      select('maze');
+      player.scrollIntoView({ block: 'center' });
+    };
   }
   select(clip);
   followViewport();

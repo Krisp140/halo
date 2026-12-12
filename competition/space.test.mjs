@@ -99,6 +99,16 @@ test('student validation scores include the failed center-drop control and both 
   assert.equal(scenarios.get('tray_ball_14x11_real_maze_50hz_v2'), 24);
 });
 
+test('the maze comparison identifies simulation scores and links back to the physical demonstration', () => {
+  const maze = html.slice(html.indexOf('id="vision"'), html.indexOf('id="delays"'));
+  assert.deepEqual([...maze.matchAll(/<figure id="([^"]+)"/g)].map(m => m[1]), ['student_maze']);
+  assert.doesNotMatch(maze, /class="tabs"/);
+  assert.match(maze, /Maze validation in simulation/);
+  assert.match(maze, /6\/24[\s\S]*24\/24[\s\S]*After DAgger/);
+  assert.match(maze, /id="watch-maze" href="#player"/);
+  assert.match(html, /data-clip="maze"/);
+});
+
 test('preliminary manipulation trials stay separate from three-repeat results', () => {
   const runs = evidence.manipulation.runs;
   assert.equal(runs.filter(r => r.repeats === 1).length, 30);
@@ -116,21 +126,21 @@ test('every recording identifies its physical or simulated source', () => {
   assert.doesNotMatch(html, /all videos are simulation/i);
 });
 
-test('the repair video leads directly to the interactive episode', () => {
-  const comparison = html.slice(html.indexOf('<section class="block" id="method"'), html.indexOf('<section id="viewer"'));
-  assert.equal(comparison.match(/<video /g).length, 1);
+test('the repair tab leads to the interactive episode', () => {
+  const comparison = html.slice(html.indexOf('<figure id="debug_attempt1_vs_attempt2"'), html.indexOf('<figure id="student_double_poke'));
   assert.match(comparison, /<figure id="debug_attempt1_vs_attempt2">/);
   assert.match(comparison, /src="media\/debug_attempt1_vs_attempt2\.mp4\?v=4s"/);
   assert.match(comparison, /poster="media\/debug_attempt1_vs_attempt2\.jpg\?v=4s"/);
   assert.match(comparison, /href="#viewer"/);
-  assert.doesNotMatch(comparison, /<pre|class="terminal"|class="tabs"|rate_2hz/);
+  assert.doesNotMatch(comparison, /<pre|class="terminal"/);
 });
 
-test('one player groups the three student recordings with the maze selected', () => {
-  const group = html.slice(html.indexOf('id="student-player"'), html.indexOf('id="delays"'));
+test('How the robot learns groups the repair and both student comparisons before the viewer', () => {
+  const group = html.slice(html.indexOf('id="method"'), html.indexOf('id="viewer"'));
+  assert.doesNotMatch(group, /rate_2hz/);
   const tabs = [...group.matchAll(/aria-controls="([^"]+)" aria-pressed="(\w+)"/g)];
   assert.deepEqual(tabs.map(m => m.slice(1)), [
-    ['student_maze', 'true'],
+    ['debug_attempt1_vs_attempt2', 'true'],
     ['student_double_poke_teacher_vs_student', 'false'],
     ['student_center_drop_base_vs_rft_wc', 'false'],
   ]);

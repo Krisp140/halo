@@ -393,7 +393,7 @@ footer svg{transform:rotate(180deg)}
 .maze-result .headline-scores{margin-top:14px}
 .maze-result .headline-scores strong{font-size:clamp(30px,3.2vw,50px)}
 .maze-result .headline-scores svg{margin-top:8px}
-#student-player{margin-top:26px}
+#maze-player{margin-top:26px}
 
 /* Recorded tool calls */
 #viewer{border-block:1px solid var(--line);padding:48px 0 56px}
@@ -487,7 +487,7 @@ footer svg{transform:rotate(180deg)}
   #cell-info{font-size:12px}
   .replays .tabs button{line-height:1.25;gap:6px;padding:0 6px;text-wrap:balance;min-height:55px}
   .replays .tabs svg{display:none}
-  #student-player .tabs button{font-size:12px;min-height:62px;line-height:1.3}
+  #method-player .tabs button{font-size:12px;min-height:62px;line-height:1.3}
   .maze-result{padding-inline:13px}
   .maze-result p{font-size:13px}
   .film-label{font-size:11px;gap:9px;padding:11px}
