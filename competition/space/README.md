@@ -6,7 +6,7 @@ colorTo: yellow
 sdk: static
 app_file: index.html
 fullWidth: true
-short_description: Watch two YAM arms balance a ball and explore the Nemotron runs.
+short_description: Nemotron 3.5 Lightning post-trained for robot control
 tags:
   - robotics
   - nemotron
